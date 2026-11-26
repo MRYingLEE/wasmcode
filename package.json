@@ -1,0 +1,32 @@
+{
+  "name": "wasmcode",
+  "version": "0.2.0",
+  "description": "Browser-native multi-thread AI coding agent workbench running real Linux 7.3 aarch64 in WebAssembly (inspired by T3 Code).",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "node scripts/sync-runtime-assets.mjs",
+    "predev": "node scripts/sync-runtime-assets.mjs",
+    "dev": "vite",
+    "prebuild": "node scripts/sync-runtime-assets.mjs",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "build:dev-image": "node scripts/build-dev-image.mjs",
+    "build:agents-image": "node scripts/build-agents-image.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "unkernel": "latest"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

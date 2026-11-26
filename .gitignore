@@ -1,0 +1,24 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Synced / generated large binary artifacts (exceed GitHub 100 MB file limit)
+# `public/unkernel.wasm` is synced automatically from node_modules via `postinstall`/`prebuild`.
+# `public/distros/alpine-dev.erofs` (377 MiB) is generated via `npm run build:dev-image` (and in CI).
+# `public/distros/agents.erofs` (655 MiB) is generated via `npm run build:agents-image`.
+public/unkernel.wasm
+public/distros/alpine-dev.erofs
+public/distros/agents.erofs
+
+# Local env overrides
+.env
+.env.local
+.env.*.local

@@ -1,0 +1,103 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      include_dev_image:
+        description: "Build and bundle alpine-dev.erofs (~377 MiB with Python 3.14, Node 24, GCC 15, Git, rg)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 (with WebAssembly JSPI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies & sync unkernel.wasm
+        run: npm ci
+
+      - name: Determine whether to bundle alpine-dev.erofs
+        id: dev_flag
+        shell: bash
+        run: |
+          if [ -n "${{ vars.VITE_DISTRO_BASE_URL }}" ]; then
+            echo "build_dev=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build_dev=${{ inputs.include_dev_image }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_dev=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore cached alpine-dev.erofs
+        if: steps.dev_flag.outputs.build_dev == 'true'
+        id: cache_dev_image
+        uses: actions/cache@v4
+        with:
+          path: public/distros/alpine-dev.erofs
+          key: alpine-dev-erofs-${{ hashFiles('scripts/build-dev-image.mjs', 'public/distros/alpine.erofs') }}
+
+      - name: Build alpine-dev.erofs inside Wasm Linux (cache miss)
+        if: steps.dev_flag.outputs.build_dev == 'true' && steps.cache_dev_image.outputs.cache-hit != 'true'
+        run: npm run build:dev-image
+
+      - name: Compute GitHub Pages base path
+        id: pages_base
+        shell: bash
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(echo "${REPO_NAME}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${REPO_LOWER}" = "${OWNER_LOWER}.github.io" ]; then
+            echo "base=/" >> "$GITHUB_OUTPUT"
+          else
+            echo "base=/${REPO_NAME}/" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build production site for GitHub Pages
+        env:
+          VITE_BASE_PATH: ${{ steps.pages_base.outputs.base }}
+          VITE_DISTRO_BASE_URL: ${{ vars.VITE_DISTRO_BASE_URL }}
+          VITE_AGENTS_DISK_URL: ${{ vars.VITE_AGENTS_DISK_URL }}
+        run: |
+          npm run build
+          touch dist/.nojekyll
+          ls -lh dist/ dist/distros/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WASMCode · Browser Wasm Linux Agent Workbench</title>
+    <script>
+      // Auto-enable Cross-Origin Isolation (SharedArrayBuffer / SMP Wasm) on static hosts like GitHub Pages
+      (function () {
+        if (window.crossOriginIsolated || !("serviceWorker" in navigator) || !window.isSecureContext) {
+          return;
+        }
+        var reloadKey = "wasmcode:coi-reloaded";
+        navigator.serviceWorker
+          .register("./coi-serviceworker.js")
+          .then(function (reg) {
+            reg.addEventListener("updatefound", function () {
+              var worker = reg.installing;
+              if (!worker) return;
+              worker.addEventListener("statechange", function () {
+                if (worker.state === "activated" && !window.crossOriginIsolated && !sessionStorage.getItem(reloadKey)) {
+                  sessionStorage.setItem(reloadKey, "1");
+                  window.location.reload();
+                }
+              });
+            });
+            if (reg.active && !window.crossOriginIsolated && !sessionStorage.getItem(reloadKey)) {
+              sessionStorage.setItem(reloadKey, "1");
+              window.location.reload();
+            }
+          })
+          .catch(function () {});
+      })();
+    </script>
+  </head>
+  <body style="background:#09090b;color:#f4f4f5;margin:0;">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
