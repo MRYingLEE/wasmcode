@@ -135,7 +135,7 @@ Open `http://127.0.0.1:5173/`. Without `alpine-dev.erofs` the VM falls back to a
 ## Test it
 
 ```bash
-npm test          # 47 unit tests: bridge, storage, migration, capsules, installer
+npm test          # 48 unit tests: bridge, storage, migration, capsules, installer
 npm run test:vm   # boots the real VM in Node, not run in CI
 ```
 

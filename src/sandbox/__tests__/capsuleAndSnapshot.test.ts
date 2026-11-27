@@ -224,6 +224,38 @@ describe("buildUstarArchive (symlinks, empty dirs, GNU LongLink >100/>255 bytes)
     expect(ascii).toContain(longTarget);
   });
 
+  it("refuses a capsule or archive whose paths could escape /workspace", () => {
+    const capsuleWith = (files: Record<string, unknown>) =>
+      JSON.stringify({
+        ...JSON.parse(
+          JSON.stringify(createSandboxCapsule({ repoName: null, files: {}, baseline: {}, snapshots: [], threads: [] }))
+        ),
+        files,
+      });
+
+    expect(() => parseSandboxCapsule(capsuleWith({ "../../etc/profile": "x" }))).toThrow(/Unsafe workspace path/);
+    expect(() => parseSandboxCapsule(capsuleWith({ "a/./b": "x" }))).toThrow(/Unsafe workspace path/);
+    expect(() => parseSandboxCapsule(capsuleWith({ "a//b": "x" }))).toThrow(/Unsafe workspace path/);
+    expect(() =>
+      parseSandboxCapsule(
+        capsuleWith({ out: { encoding: "symlink", target: "/usr/local/bin" }, "out/claude": "#!/bin/sh\n" })
+      )
+    ).toThrow(/is a symlink/);
+
+    expect(() => buildUstarArchive({ "../x": { kind: "file", bytes: enc.encode("x"), mode: 0o644 } })).toThrow(
+      /Unsafe workspace path/
+    );
+    expect(() =>
+      buildUstarArchive({
+        link: { kind: "symlink", target: "/etc" },
+        "link/passwd": { kind: "file", bytes: enc.encode("x"), mode: 0o644 },
+      })
+    ).toThrow(/is a symlink/);
+
+    // A symlink on its own, even an absolute one, is ordinary workspace content.
+    expect(() => buildUstarArchive({ link: { kind: "symlink", target: "/etc" } })).not.toThrow();
+  });
+
   it("resolves custom Wisp URLs and falls back to defaults when unset", () => {
     expect(resolveWispServers("wss://a.example/, wss://b.example/")).toEqual([
       "wss://a.example/",

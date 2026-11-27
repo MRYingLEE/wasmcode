@@ -229,6 +229,50 @@ export function countSnapshotEntries(snap: WorkspaceSnapshot): number {
   return 0;
 }
 
+/**
+ * Reasons a workspace path must not reach the guest's `tar`. An archive can come
+ * from a file the user imported, so its paths are untrusted: a `..` segment or an
+ * entry placed under a symlink could write outside /workspace.
+ */
+export function unsafeWorkspacePathReason(relPath: string): string | null {
+  if (relPath.includes("\0")) return "contains a NUL byte";
+  for (const segment of relPath.split("/")) {
+    if (segment === "") return "has an empty path segment";
+    if (segment === "." || segment === "..") return `has a "${segment}" path segment`;
+  }
+  return null;
+}
+
+/**
+ * Throw if any entry could escape /workspace when unpacked. Paths must already
+ * have their leading and trailing slashes removed.
+ */
+export function assertSafeWorkspaceEntries(entries: Record<string, WorkspaceEntry>): void {
+  const symlinks = new Set<string>();
+  for (const [relPath, entry] of Object.entries(entries)) {
+    const reason = unsafeWorkspacePathReason(relPath);
+    if (reason) throw new Error(`Unsafe workspace path ${JSON.stringify(relPath)}: it ${reason}.`);
+    if (entry.kind === "symlink") {
+      if (entry.target === "" || entry.target.includes("\0")) {
+        throw new Error(`Unsafe symlink target for ${JSON.stringify(relPath)}.`);
+      }
+      symlinks.add(relPath);
+    }
+  }
+  if (symlinks.size === 0) return;
+  for (const relPath of Object.keys(entries)) {
+    const parts = relPath.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join("/");
+      if (symlinks.has(parent)) {
+        throw new Error(
+          `Unsafe workspace path ${JSON.stringify(relPath)}: its parent ${JSON.stringify(parent)} is a symlink.`
+        );
+      }
+    }
+  }
+}
+
 export function normalizeSnapshotEntry(
   relPath: string,
   entry: WorkspaceSnapshotEntry
@@ -432,7 +476,7 @@ export function buildUstarArchive(entries: Record<string, WorkspaceEntry>): Uint
       const dirKey = parts.slice(0, i).join("/");
       if (!emittedDirs.has(dirKey)) {
         emittedDirs.add(dirKey);
-        const explicitDir = entries[dirKey];
+        const explicitDir = cleaned[dirKey];
         const dirMode =
           explicitDir && explicitDir.kind === "dir" ? explicitDir.mode & 0o7777 || 0o755 : 0o755;
         emitTarEntry(chunks, {
@@ -446,13 +490,17 @@ export function buildUstarArchive(entries: Record<string, WorkspaceEntry>): Uint
     }
   };
 
-  const sortedPaths = Object.keys(entries).sort();
-
-  for (const rawPath of sortedPaths) {
+  const cleaned: Record<string, WorkspaceEntry> = {};
+  for (const [rawPath, entry] of Object.entries(entries)) {
     const relPath = rawPath.replace(/^\/+/, "").replace(/\/+$/, "");
-    if (!relPath) continue;
+    if (relPath) cleaned[relPath] = entry;
+  }
+  assertSafeWorkspaceEntries(cleaned);
 
-    const entry = entries[rawPath];
+  const sortedPaths = Object.keys(cleaned).sort();
+
+  for (const relPath of sortedPaths) {
+    const entry = cleaned[relPath];
     ensureParentDirs(relPath);
 
     if (entry.kind === "dir") {

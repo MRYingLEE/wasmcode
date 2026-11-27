@@ -5,6 +5,7 @@ import type {
   WorkspaceSnapshotEntry,
 } from "../types";
 import {
+  assertSafeWorkspaceEntries,
   base64ToBytes,
   bytesToBase64,
   isUtf8TextBytes,
@@ -126,6 +127,8 @@ function decodeFileMapFromCapsule(
     if (!clean || clean === ".git" || clean.startsWith(".git/")) continue;
     out[clean] = decodeEntryFromCapsule(clean, val);
   }
+  // A capsule is a file from outside the page. Refuse one that could write outside /workspace.
+  assertSafeWorkspaceEntries(out);
   return out;
 }
 
