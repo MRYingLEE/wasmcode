@@ -3,8 +3,18 @@ import { UploadCloud } from "lucide-react";
 import type { ApprovalDecision } from "./agent/agentLoop";
 import { AgentChat } from "./components/AgentChat";
 import { CommandPalette } from "./components/CommandPalette";
+import { MobileNav, type MobileView } from "./components/MobileNav";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  SetupScreen,
+  type SetupChoices,
+  type SetupRun,
+  type SetupStep,
+} from "./components/SetupScreen";
 import { ThreadSidebar } from "./components/ThreadSidebar";
+import { defaultPanelsOpen, isPhoneViewport, useIsMobile, useVisualViewportHeight } from "./hooks/useIsMobile";
+import { resolveNativeHarnessCredential } from "./controlPlane/credentials";
+import { AGENT_CLI_IDS, AGENT_CLI_PACKAGES, formatMegabytes } from "./sandbox/agentInstall";
 import { WorkspacePane, type WorkbenchTab } from "./components/WorkspacePane";
 import {
   BUILT_IN_DRIVERS,
@@ -78,12 +88,39 @@ function defaultNetworkEnabled(): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
 }
 
+const SETUP_STORAGE_KEY = "wasmcode:setup:v1";
+const PHONE_AUTOBOOT_STORAGE_KEY = "wasmcode:phone-autoboot:v1";
+
+type BootGate = "setup" | "resume" | null;
+
+/**
+ * What stands between a page load and booting the VM. A first visit gets the
+ * setup screen. A phone that has been set up is asked before each boot, because
+ * a boot can download the Linux image again. `?setup` forces the setup screen.
+ */
+function initialBootGate(): BootGate {
+  try {
+    if (new URLSearchParams(window.location.search).has("setup")) return "setup";
+    if (!localStorage.getItem(SETUP_STORAGE_KEY)) {
+      // A browser that already has settings was in use before setup existed.
+      if (!localStorage.getItem(SETTINGS_STORAGE_KEY)) return "setup";
+      localStorage.setItem(SETUP_STORAGE_KEY, "done");
+    }
+    if (isPhoneViewport() && localStorage.getItem(PHONE_AUTOBOOT_STORAGE_KEY) !== "1") return "resume";
+  } catch {
+    // Storage is blocked: boot directly, as before.
+  }
+  return null;
+}
+
+const DEMO_PROJECT_MARKERS = ["src/log_analyzer.py", "tests/test_analyzer.py"];
+
 const DEFAULT_SETTINGS: AgentSettings = {
-  provider: "demo",
+  provider: "anthropic",
   apiKey: "",
   anthropicApiKey: "",
   openaiApiKey: "",
-  model: "demo-scripted",
+  model: "",
   baseUrl: "",
   permissionMode: "auto",
   enableNetwork: defaultNetworkEnabled(),
@@ -105,18 +142,16 @@ function loadSettings(): AgentSettings {
   }
 }
 
-function makeDefaultThread(driver: DriverKind, index = 1): ThreadRecord {
+function makeDefaultThread(driver: DriverKind, settings: AgentSettings): ThreadRecord {
   const meta = BUILT_IN_DRIVERS.find((d) => d.kind === driver) ?? BUILT_IN_DRIVERS[2];
+  // The in-page agent's model depends on the provider; it is filled in from the live catalog.
+  const model =
+    driver === "native-harness" ? (settings.provider === "demo" ? "demo-scripted" : "") : meta.defaultModel;
   return {
     id: `thr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    title:
-      driver === "claude-cli"
-        ? `Claude CLI #${index}`
-        : driver === "codex-cli"
-        ? `Codex CLI #${index}`
-        : `Workspace Thread #${index}`,
+    title: "New thread",
     driver,
-    model: meta.defaultModel,
+    model,
     cwd: "/workspace",
     status: "idle",
     createdAt: Date.now(),
@@ -182,10 +217,15 @@ export function App() {
   const [modelCatalogs, setModelCatalogs] = useState<Record<DriverKind, DriverModelCatalog>>({
     "claude-cli": { models: FALLBACK_CLAUDE_MODELS, source: "claude cli aliases" },
     "codex-cli": { models: FALLBACK_CODEX_MODELS, source: "waiting for VM" },
-    "native-harness": {
-      models: [{ id: "demo-scripted", label: "Demo Scripted Agent (No Key)", isDefault: true }],
-      source: "built-in demo",
-    },
+    "native-harness":
+      settings.provider === "demo"
+        ? {
+            models: [{ id: "demo-scripted", label: "Demo Scripted Agent (No Key)", isDefault: true }],
+            source: "built-in demo",
+          }
+        : settings.provider === "anthropic"
+        ? { models: FALLBACK_CLAUDE_MODELS.slice(1), source: "add anthropic key for live list" }
+        : { models: [], source: "waiting for VM" },
   });
 
   const [authStatus, setAuthStatus] = useState<CliAuthStatus>({
@@ -201,9 +241,24 @@ export function App() {
   }, []);
 
   // T3 Code Resizable & Collapsible Layout State
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // On a phone the chat is the base view: the sidebar slides over it and the
+  // workbench covers it, so both start closed.
+  const isMobile = useIsMobile();
+  const isMobileRef = useRef(isMobile);
+  isMobileRef.current = isMobile;
+  useVisualViewportHeight(isMobile);
+  const [sidebarOpen, setSidebarOpen] = useState(() => defaultPanelsOpen().sidebar);
   const [sidebarWidth, setSidebarWidth] = useState(260);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(() => defaultPanelsOpen().drawer);
+  const lastIsMobile = useRef(isMobile);
+  useEffect(() => {
+    // Reset the panels only when the layout changes, for example on rotation.
+    if (lastIsMobile.current === isMobile) return;
+    lastIsMobile.current = isMobile;
+    const next = defaultPanelsOpen();
+    setSidebarOpen(next.sidebar);
+    setDrawerOpen(next.drawer);
+  }, [isMobile]);
   const [drawerWidth, setDrawerWidth] = useState(460);
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("terminal");
   const [draggingEdge, setDraggingEdge] = useState<"left" | "right" | null>(null);
@@ -244,13 +299,13 @@ export function App() {
   const localDirHandleRef = useRef<FsDirectoryHandle | null>(null);
   const [hasLocalHandle, setHasLocalHandle] = useState(false);
 
-  const [selectedFile, setSelectedFile] = useState<string | null>("/workspace/src/log_analyzer.py");
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileRevision, setFileRevision] = useState(0);
 
   const [snapshots, setSnapshots] = useState<WorkspaceSnapshot[]>([]);
 
   const [threads, setThreads] = useState<ThreadRecord[]>(() => [
-    makeDefaultThread("native-harness", 1),
+    makeDefaultThread("native-harness", settingsRef.current),
   ]);
   const [activeThreadId, setActiveThreadId] = useState<string>(() => threads[0].id);
   const threadsRef = useRef<ThreadRecord[]>(threads);
@@ -341,6 +396,44 @@ export function App() {
     []
   );
 
+  // The in-page agent's model list depends on the provider. Move a thread off a
+  // model its provider does not offer, for example after the demo is switched on or off.
+  useEffect(() => {
+    if (activeThread.driver !== "native-harness" || activeThread.status === "running") return;
+    const catalog = modelCatalogs["native-harness"];
+    if (catalog.loading || catalog.models.length === 0) return;
+    if (catalog.models.some((m) => m.id === activeThread.model)) return;
+    const fallback = catalog.models.find((m) => m.isDefault) ?? catalog.models[0];
+    updateThread(activeThread.id, (t) => ({ ...t, model: fallback.id }));
+  }, [activeThread.driver, activeThread.id, activeThread.model, activeThread.status, modelCatalogs, updateThread]);
+
+  // First-run setup and the phone boot prompt
+  const [gate, setGate] = useState<BootGate>(initialBootGate);
+  const gateRef = useRef(gate);
+  gateRef.current = gate;
+  const [setupRun, setSetupRun] = useState<SetupRun | null>(null);
+  const hydratedRef = useRef<{ promise: Promise<void>; resolve: () => void }>(null as never);
+  if (!hydratedRef.current) {
+    let resolve = () => {};
+    const promise = new Promise<void>((r) => (resolve = r));
+    hydratedRef.current = { promise, resolve };
+  }
+  /** A command to type once the terminal's shell is attached, for example a CLI sign-in. */
+  const pendingTerminalCmdRef = useRef<string | null>(null);
+
+  const bootVm = useCallback(async (s: AgentSettings) => {
+    await sandboxKernel.boot({
+      memoryMiB: s.memoryMiB,
+      cpus: s.cpus,
+      enableNetwork: s.enableNetwork,
+      wispUrl: s.wispUrl,
+      distro: s.distro,
+      persistLinuxDisk: s.persistLinuxDisk,
+      enableRealClis: s.enableRealClis,
+    });
+    setBootNonce((n) => n + 1);
+  }, []);
+
   // Global T3 Code keyboard shortcuts: ⌘K palette, ⌘B sidebar, ⌘J terminal, ⌘, settings, Escape modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -393,7 +486,7 @@ export function App() {
     setActiveCanvasId(artifact.id);
     setPreviewMode("canvas");
     setActiveTab("preview");
-    setDrawerOpen(true);
+    if (!isMobileRef.current) setDrawerOpen(true);
     pushToast(`Rendered "${artifact.title}" in Live Canvas`);
   }, [pushToast]);
 
@@ -420,13 +513,15 @@ export function App() {
       onOpenFile: (guestPath) => {
         setSelectedFile(guestPath);
         setActiveTab("editor");
-        setDrawerOpen(true);
+        if (isMobileRef.current) pushToast(`Opened ${guestPath.split("/").pop()} in Editor`);
+        else setDrawerOpen(true);
       },
       onOpenPreview: (url) => {
         setPreviewUrlOverride(url);
         setPreviewMode("http");
         setActiveTab("preview");
-        setDrawerOpen(true);
+        if (isMobileRef.current) pushToast("Preview is ready");
+        else setDrawerOpen(true);
       },
       onRenderArtifact: handlePushCanvasArtifact,
       onToast: (msg) => pushToast(msg),
@@ -458,6 +553,7 @@ export function App() {
   // Hydrate IDB & boot Wasm Linux kernel
   useEffect(() => {
     sandboxKernel.bindSettingsGetter(() => settingsRef.current);
+    const hydrated = hydratedRef.current;
 
     const unsubTelemetry = sandboxKernel.onTelemetry(setTelemetry);
     const unsubPersistence = sandboxKernel.onPersistence((s) => setPersistenceStatus(s));
@@ -492,25 +588,14 @@ export function App() {
 
       if (wsInfo.restored) {
         const files = sandboxKernel.flattenWorkspaceFiles();
-        const firstPath = Object.keys(files).sort()[0];
-        if (firstPath && !files["src/log_analyzer.py"]) {
-          setSelectedFile(`/workspace/${firstPath}`);
-        }
+        const firstPath = files["src/log_analyzer.py"] !== undefined ? "src/log_analyzer.py" : Object.keys(files).sort()[0];
+        if (firstPath) setSelectedFile(`/workspace/${firstPath}`);
       }
 
-      const initial = loadSettings();
-      await sandboxKernel
-        .boot({
-          memoryMiB: initial.memoryMiB,
-          cpus: initial.cpus,
-          enableNetwork: initial.enableNetwork,
-          wispUrl: initial.wispUrl,
-          distro: initial.distro,
-          persistLinuxDisk: initial.persistLinuxDisk,
-          enableRealClis: initial.enableRealClis,
-        })
-        .then(() => setBootNonce((n) => n + 1))
-        .catch(() => {});
+      hydrated.resolve();
+      // Setup, or a phone waiting for a tap, boots the VM later.
+      if (gateRef.current) return;
+      await bootVm(loadSettings()).catch(() => {});
     })();
 
     return () => {
@@ -523,7 +608,7 @@ export function App() {
       unsubHostCmds();
       unsubStorageWarn();
     };
-  }, [pushToast, refreshWorkspaceView]);
+  }, [bootVm, pushToast, refreshWorkspaceView]);
 
   const appendSystemMessage = useCallback(
     (threadId: string, text: string) => {
@@ -544,6 +629,198 @@ export function App() {
       setDrawerOpen(false);
     } else {
       setActiveTab(tab);
+      setDrawerOpen(true);
+    }
+  };
+
+  const applySettings = (next: AgentSettings) => {
+    setSettings(next);
+    settingsRef.current = next;
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    if (next.provider === "demo") {
+      setModelCatalogs((prev) => ({
+        ...prev,
+        "native-harness": {
+          models: [{ id: "demo-scripted", label: "Demo Scripted Agent (No Key)", isDefault: true }],
+          source: "built-in demo",
+        },
+      }));
+    }
+  };
+
+  /** The driver a new thread starts on: an installed CLI if there is one. */
+  const preferredDriver = (): DriverKind => {
+    const clis = sandboxKernel.getTelemetry().agentClis;
+    return clis.claude ? "claude-cli" : clis.codex ? "codex-cli" : "native-harness";
+  };
+
+  const finishSetup = (choices: SetupChoices | null) => {
+    // Start on an agent the user picked, not on one that merely happens to be present.
+    const installed = sandboxKernel.getTelemetry().agentClis;
+    const picked = choices ? AGENT_CLI_IDS.find((id) => choices.agents[id].enabled && installed[id]) : undefined;
+    const driver: DriverKind = !choices
+      ? preferredDriver()
+      : picked === "claude"
+      ? "claude-cli"
+      : picked === "codex"
+      ? "codex-cli"
+      : "native-harness";
+    const fresh = makeDefaultThread(driver, settingsRef.current);
+    setThreads([fresh]);
+    setActiveThreadId(fresh.id);
+    void savePersistedThreads([fresh]);
+    try {
+      localStorage.setItem(SETUP_STORAGE_KEY, "done");
+    } catch {
+      // Storage is blocked: setup shows again on the next visit.
+    }
+    refreshWorkspaceView();
+    if (choices?.demoProject) setSelectedFile("/workspace/src/log_analyzer.py");
+
+    // Start the first subscription sign-in in the terminal.
+    const signIn = choices
+      ? AGENT_CLI_IDS.find(
+          (id) => installed[id] && choices.agents[id].enabled && choices.agents[id].method === "subscription"
+        )
+      : undefined;
+    if (signIn) {
+      pendingTerminalCmdRef.current = signIn === "claude" ? "claude auth login\n" : "codex login --device-auth\n";
+      setActiveTab("terminal");
+      setDrawerOpen(true);
+    }
+    setSetupRun(null);
+    setGate(null);
+  };
+
+  const handleRunSetup = async (choices: SetupChoices) => {
+    const wanted = AGENT_CLI_IDS.filter((id) => choices.agents[id].enabled);
+    const steps: SetupStep[] = [
+      { id: "boot", label: "Boot Linux", status: "pending" },
+      ...wanted.map(
+        (id): SetupStep => ({ id, label: `Install ${AGENT_CLI_PACKAGES[id].label}`, status: "pending" })
+      ),
+    ];
+    const patchStep = (id: SetupStep["id"], patch: Partial<SetupStep>) =>
+      setSetupRun((prev) =>
+        prev ? { ...prev, steps: prev.steps.map((st) => (st.id === id ? { ...st, ...patch } : st)) } : prev
+      );
+    const fail = (id: SetupStep["id"], err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      setSetupRun((prev) =>
+        prev
+          ? {
+              steps: prev.steps.map((st) => (st.id === id ? { ...st, status: "error", percent: undefined } : st)),
+              error: { stepId: id, message },
+            }
+          : prev
+      );
+    };
+    setSetupRun({ steps, error: null });
+
+    const next: AgentSettings = { ...settingsRef.current };
+    const claudeKey = choices.agents.claude.apiKey.trim();
+    const codexKey = choices.agents.codex.apiKey.trim();
+    if (choices.agents.claude.enabled && choices.agents.claude.method === "key" && claudeKey) {
+      next.anthropicApiKey = claudeKey;
+    }
+    if (choices.agents.codex.enabled && choices.agents.codex.method === "key" && codexKey) {
+      next.openaiApiKey = codexKey;
+    }
+    // With no CLI, the demo project runs on the scripted agent, which needs no key.
+    if (choices.demoProject && wanted.length === 0) {
+      next.provider = "demo";
+      next.model = "demo-scripted";
+    }
+    applySettings(next);
+
+    try {
+      await hydratedRef.current.promise;
+      if (choices.demoProject) await sandboxKernel.loadDemoWorkspace();
+      patchStep("boot", { status: "active" });
+      if (sandboxKernel.getTelemetry().status !== "ready") await bootVm(next);
+      patchStep("boot", { status: "done", detail: undefined });
+    } catch (err) {
+      fail("boot", sandboxKernel.getTelemetry().error || err);
+      return;
+    }
+
+    for (const id of wanted) {
+      const pkg = AGENT_CLI_PACKAGES[id];
+      if (sandboxKernel.getTelemetry().agentClis[id]) {
+        patchStep(id, { status: "done", detail: "Already installed", percent: undefined });
+        continue;
+      }
+      patchStep(id, { status: "active", detail: `0 MB / ${formatMegabytes(pkg.tarballBytes)}`, percent: 0 });
+      try {
+        await sandboxKernel.installAgentCli(id, {
+          onProgress: (p) =>
+            patchStep(id, {
+              detail:
+                p.phase === "download"
+                  ? `${formatMegabytes(p.loaded)} / ${formatMegabytes(p.total)}`
+                  : "Checking SHA-256",
+              percent: Math.min(100, Math.round((p.loaded / p.total) * 100)),
+            }),
+        });
+        patchStep(id, { status: "done", detail: `Version ${pkg.version}`, percent: undefined });
+      } catch (err) {
+        fail(id, err);
+        return;
+      }
+    }
+
+    void refreshModelsAndAuth(false);
+    finishSetup(choices);
+  };
+
+  const handleSkipSetup = () => {
+    finishSetup(null);
+    void hydratedRef.current.promise.then(() => bootVm(settingsRef.current)).catch(() => {});
+  };
+
+  const handleResumeBoot = (remember: boolean) => {
+    if (remember) {
+      try {
+        localStorage.setItem(PHONE_AUTOBOOT_STORAGE_KEY, "1");
+      } catch {
+        // Storage is blocked: ask again next time.
+      }
+    }
+    setGate(null);
+    void hydratedRef.current.promise.then(() => bootVm(settingsRef.current)).catch(() => {});
+  };
+
+  const handleLoadDemoProject = async () => {
+    try {
+      await sandboxKernel.loadDemoWorkspace();
+    } catch (err) {
+      pushToast(`Could not load the demo project: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    refreshWorkspaceView();
+    setSelectedFile("/workspace/src/log_analyzer.py");
+    // With no key for the in-page agent, switch it to the scripted demo agent.
+    const current = settingsRef.current;
+    if (activeThread.driver === "native-harness" && !resolveNativeHarnessCredential(current)) {
+      applySettings({ ...current, provider: "demo", model: "demo-scripted" });
+      updateThread(activeThread.id, (t) => ({ ...t, model: "demo-scripted" }));
+      void refreshModelsAndAuth(false);
+    }
+    pushToast("Demo project loaded into /workspace");
+  };
+
+  const handleTerminalReady = useCallback(() => {
+    const cmd = pendingTerminalCmdRef.current;
+    if (!cmd) return;
+    pendingTerminalCmdRef.current = null;
+    window.setTimeout(() => terminalSenderRef.current?.(cmd), 250);
+  }, []);
+
+  const handleSelectMobileView = (view: MobileView) => {
+    if (view === "chat") {
+      setDrawerOpen(false);
+    } else {
+      setActiveTab(view);
       setDrawerOpen(true);
     }
   };
@@ -603,7 +880,7 @@ export function App() {
       catalog?.models.find((m) => m.isDefault)?.id ||
       catalog?.models[0]?.id ||
       (BUILT_IN_DRIVERS.find((d) => d.kind === driver)?.defaultModel ?? "default");
-    const next = { ...makeDefaultThread(driver, threads.length + 1), model: defaultModel };
+    const next = { ...makeDefaultThread(driver, settingsRef.current), model: defaultModel };
     setThreads((prev) => {
       const updated = [next, ...prev];
       void savePersistedThreads(updated);
@@ -647,7 +924,7 @@ export function App() {
     abortControllersRef.current.delete(id);
     setThreads((prev) => {
       const remaining = prev.filter((t) => t.id !== id);
-      const safe = remaining.length > 0 ? remaining : [makeDefaultThread("native-harness", 1)];
+      const safe = remaining.length > 0 ? remaining : [makeDefaultThread(preferredDriver(), settingsRef.current)];
       if (activeThreadId === id) {
         setActiveThreadId(safe[0].id);
       }
@@ -824,7 +1101,7 @@ export function App() {
     for (const c of abortControllersRef.current.values()) c.abort();
     abortControllersRef.current.clear();
 
-    const freshThread = makeDefaultThread("native-harness", 1);
+    const freshThread = makeDefaultThread(wipeLinuxDisk ? "native-harness" : preferredDriver(), settingsRef.current);
     setThreads([freshThread]);
     setActiveThreadId(freshThread.id);
 
@@ -849,7 +1126,7 @@ export function App() {
       initialSnapshotLabel: "Fresh workspace",
     });
     setBootNonce((n) => n + 1);
-    setSelectedFile("/workspace/src/log_analyzer.py");
+    setSelectedFile(null);
     setShowSettings(false);
     pushToast("Fresh sandbox ready");
   };
@@ -1098,9 +1375,30 @@ export function App() {
     updateThread(id, (t) => ({ ...t, status: "idle" }));
   };
 
+  if (gate) {
+    return (
+      <SetupScreen
+        mode={gate}
+        subscriptionAvailable={settings.enableNetwork}
+        run={
+          setupRun && {
+            ...setupRun,
+            steps: setupRun.steps.map((st) =>
+              st.id === "boot" && st.status === "active" ? { ...st, detail: telemetry.stage } : st
+            ),
+          }
+        }
+        onRun={(choices) => void handleRunSetup(choices)}
+        onContinue={() => finishSetup(null)}
+        onSkip={handleSkipSetup}
+        onResume={handleResumeBoot}
+      />
+    );
+  }
+
   return (
     <div
-      className="t3-shell"
+      className={`t3-shell${isMobile ? " is-mobile" : ""}${isMobile && drawerOpen ? " drawer-open" : ""}`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
           e.preventDefault();
@@ -1169,6 +1467,7 @@ export function App() {
 
       {sidebarOpen && (
         <>
+          {isMobile && <div className="mobile-scrim" onClick={() => setSidebarOpen(false)} />}
           <ThreadSidebar
             width={sidebarWidth}
             threads={threads}
@@ -1181,18 +1480,39 @@ export function App() {
             hasLocalHandle={hasLocalHandle}
             changeMap={changeMap}
             activeAppearance={activeTheme.appearance}
-            onSelectThread={setActiveThreadId}
-            onCreateThread={handleCreateThread}
+            onSelectThread={(id) => {
+              setActiveThreadId(id);
+              if (isMobile) {
+                setSidebarOpen(false);
+                setDrawerOpen(false);
+              }
+            }}
+            onCreateThread={(kind) => {
+              handleCreateThread(kind);
+              if (isMobile) {
+                setSidebarOpen(false);
+                setDrawerOpen(false);
+              }
+            }}
             onTogglePinThread={handleTogglePinThread}
             onDeleteThread={handleDeleteThread}
-            onOpenCommandPalette={() => setShowPalette(true)}
+            onOpenCommandPalette={() => {
+              setShowPalette(true);
+              if (isMobile) setSidebarOpen(false);
+            }}
             onToggleAppearance={handleToggleAppearance}
-            onSelectFile={handleOpenFile}
+            onSelectFile={(path) => {
+              handleOpenFile(path);
+              if (isMobile) setSidebarOpen(false);
+            }}
             onCreateFile={handleCreateFile}
             onOpenLocalDirectory={() => void handleOpenLocalDirectory()}
             onImportFiles={(files) => void handleImportFiles(files)}
             onToggleNetwork={handleToggleNetwork}
-            onOpenSettings={() => setShowSettings(true)}
+            onOpenSettings={() => {
+              setShowSettings(true);
+              if (isMobile) setSidebarOpen(false);
+            }}
             onCollapseSidebar={() => setSidebarOpen(false)}
           />
           <div
@@ -1210,6 +1530,8 @@ export function App() {
         modelCatalog={modelCatalogs[activeThread.driver]}
         authStatus={authStatus}
         workspaceFiles={workspaceFiles}
+        demoProject={DEMO_PROJECT_MARKERS.every((f) => workspaceFiles.includes(f))}
+        onLoadDemoProject={() => void handleLoadDemoProject()}
         frozenVm={frozenVm}
         pendingApprovalId={
           pendingApproval?.threadId === activeThread.id ? pendingApproval.toolId : null
@@ -1243,7 +1565,8 @@ export function App() {
         onOpenSettings={() => setShowSettings(true)}
       />
 
-      {drawerOpen && (
+      {/* On a phone the workbench stays mounted, hidden, so the terminal keeps its size and session. */}
+      {(drawerOpen || isMobile) && (
         <>
           <div
             className={`t3-resizer ${draggingEdge === "right" ? "dragging" : ""}`}
@@ -1271,6 +1594,7 @@ export function App() {
             proxyLogs={proxyLogs}
             terminalPalette={activeTheme.terminal}
             onRegisterTerminalSender={handleRegisterTerminalSender}
+            onTerminalReady={handleTerminalReady}
             onTabChange={setActiveTab}
             onPreviewModeChange={setPreviewMode}
             onSelectCanvasId={setActiveCanvasId}
@@ -1288,6 +1612,15 @@ export function App() {
             onDownloadTarGz={handleDownloadTarGz}
           />
         </>
+      )}
+
+      {isMobile && (
+        <MobileNav
+          active={drawerOpen ? activeTab : "chat"}
+          changeCount={changes.length}
+          canvasCount={canvasArtifacts.length}
+          onSelect={handleSelectMobileView}
+        />
       )}
 
       {showSettings && (

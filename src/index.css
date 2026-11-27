@@ -1686,3 +1686,838 @@ textarea {
   gap: 8px;
   text-align: center;
 }
+
+/* =========================
+   Command palette placement
+   ========================= */
+.palette-backdrop {
+  align-items: flex-start;
+  padding-top: 12vh;
+}
+
+/* =========================
+   Touch input (phones, tablets, touch laptops)
+   ========================= */
+@media (hover: none) {
+  /* Nothing may depend on hover to be reachable. */
+  .thread-del,
+  .msg-user-actions,
+  .msg-assistant-actions {
+    opacity: 1;
+  }
+}
+
+@media (pointer: coarse) {
+  /* Widen the tap area of small icon buttons without moving the layout. */
+  .btn-icon::after,
+  .thread-del::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+  .thread-del {
+    position: relative;
+  }
+}
+
+/* Terminal key row: hidden unless the phone layout is active. */
+.terminal-keys {
+  display: none;
+}
+
+/* =========================
+   Phone layout
+   `.is-mobile` is set by useIsMobile at 760px and below. The chat is the base
+   view, the sidebar slides over it, and the workbench covers it. A bottom bar
+   switches between them.
+   ========================= */
+.t3-shell.is-mobile {
+  --nav-h: 54px;
+  --nav-total: calc(var(--nav-h) + env(safe-area-inset-bottom, 0px));
+  flex-direction: column;
+  position: relative;
+  height: var(--vvh, 100dvh);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.is-mobile .t3-resizer {
+  display: none;
+}
+
+.is-mobile .t3-main {
+  flex: 1 1 0;
+  width: 100%;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+}
+/* Hidden, not removed: the chat keeps its scroll position and leaves the tab order. */
+.is-mobile.drawer-open .t3-main {
+  visibility: hidden;
+}
+
+/* Workbench: a full-screen layer above the chat and above the bottom bar. */
+.is-mobile .t3-drawer {
+  position: absolute;
+  top: 0;
+  bottom: var(--nav-total);
+  left: env(safe-area-inset-left, 0px);
+  right: env(safe-area-inset-right, 0px);
+  width: auto !important;
+  height: auto;
+  border-left: none;
+  z-index: 30;
+  visibility: hidden;
+  pointer-events: none;
+}
+.is-mobile.drawer-open .t3-drawer {
+  visibility: visible;
+  pointer-events: auto;
+}
+/* The bottom bar replaces the tab strip and the close button. */
+.is-mobile .drawer-header {
+  display: none;
+}
+
+/* Bottom bar */
+.mobile-nav {
+  flex-shrink: 0;
+  position: relative;
+  z-index: 40;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  height: var(--nav-total);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border);
+}
+.mobile-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.mobile-nav-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 26px;
+  border-radius: 99px;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.mobile-nav-icon .icon-badge {
+  top: -2px;
+  right: 2px;
+}
+.mobile-nav-item[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+}
+.mobile-nav-item[aria-current="page"] .mobile-nav-icon {
+  background: var(--bg-active);
+}
+.mobile-nav-item:active .mobile-nav-icon {
+  background: var(--bg-hover);
+}
+.mobile-nav-item:focus-visible {
+  outline: none;
+}
+.mobile-nav-item:focus-visible .mobile-nav-icon {
+  box-shadow: 0 0 0 2px var(--border-focus);
+}
+
+/* Sidebar: slides over the chat */
+.mobile-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(0, 0, 0, 0.6);
+  animation: scrim-in 0.2s ease-out;
+}
+.is-mobile .t3-sidebar {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 71;
+  width: min(86vw, 320px) !important;
+  height: auto;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  box-shadow: var(--shadow-lg);
+  animation: sidebar-in 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes sidebar-in {
+  from { transform: translateX(-100%); }
+}
+@keyframes scrim-in {
+  from { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mobile-scrim,
+  .is-mobile .t3-sidebar {
+    animation: none;
+  }
+}
+
+.is-mobile .sidebar-header {
+  height: 52px;
+}
+.is-mobile .t3-sidebar .btn-icon {
+  width: 36px !important;
+  height: 36px !important;
+}
+.is-mobile .thread-card {
+  padding: 11px 10px;
+}
+.is-mobile .thread-card-title {
+  font-size: 13.5px;
+}
+.is-mobile .thread-del {
+  padding: 6px;
+}
+.is-mobile .tree-row {
+  min-height: 36px;
+}
+.is-mobile .mini-pill {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+.is-mobile .popover-item {
+  padding: 11px 10px;
+}
+
+/* Chat header: the bottom bar carries the view switches. */
+.is-mobile .thread-header {
+  height: 52px;
+  padding: 0 8px 0 6px;
+  gap: 6px;
+}
+.is-mobile .thread-header-left {
+  flex: 1;
+}
+.is-mobile .thread-header .drawer-toggle,
+.is-mobile .thread-header .header-meta-pill {
+  display: none;
+}
+.is-mobile .thread-header .btn-icon {
+  width: 40px;
+  height: 40px;
+}
+.is-mobile .thread-title-text {
+  font-size: 15px;
+}
+.is-mobile .diff-stat-btn {
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+/* Conversation */
+.is-mobile .thread-scroll {
+  padding: 16px 14px 20px;
+  overscroll-behavior: contain;
+}
+.is-mobile .empty-state {
+  margin-top: 16px;
+}
+.is-mobile .starter-grid {
+  grid-template-columns: 1fr !important;
+}
+.is-mobile .starter-card {
+  padding: 14px;
+}
+.is-mobile .starter-card-title {
+  font-size: 13.5px;
+}
+.is-mobile .starter-card-desc {
+  font-size: 12.5px;
+}
+
+/* Composer: one row of controls that scrolls sideways, send button pinned. */
+.is-mobile .composer-dock {
+  padding: 6px 10px 10px;
+}
+.is-mobile .composer-bar {
+  flex-wrap: nowrap;
+}
+.is-mobile .composer-controls {
+  flex: 1;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  /* Fade the right edge so the row reads as scrollable. */
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  padding-right: 18px;
+}
+.is-mobile .composer-controls::-webkit-scrollbar {
+  display: none;
+}
+.is-mobile .composer-controls > * {
+  flex-shrink: 0;
+}
+.is-mobile .composer-select {
+  padding: 8px 10px;
+  font-size: 13px;
+  max-width: 170px;
+}
+.is-mobile .composer-controls .btn-icon {
+  width: 36px !important;
+  height: 36px !important;
+}
+.is-mobile .composer-controls .btn-xs {
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.is-mobile .send-circle {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+}
+.is-mobile .slash-menu {
+  width: 100%;
+}
+.is-mobile .slash-item {
+  padding: 10px;
+}
+
+/* iOS zooms the page when a focused field is under 16px. The code editor keeps
+   its size so that more columns fit. */
+.is-mobile input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.is-mobile textarea:not(.editor-textarea):not(.xterm-helper-textarea),
+.is-mobile .field select {
+  font-size: 16px !important;
+}
+
+/* Workbench contents */
+.is-mobile .btn {
+  padding: 8px 12px;
+  font-size: 12.5px;
+}
+.is-mobile .btn-xs {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.is-mobile .terminal-toolbar {
+  gap: 8px;
+  padding: 4px 6px 4px 12px;
+}
+.is-mobile .terminal-toolbar > div {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.is-mobile .terminal-host {
+  padding: 6px 2px 2px 8px;
+}
+.is-mobile .terminal-keys {
+  display: flex;
+  gap: 5px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.is-mobile .terminal-keys::-webkit-scrollbar {
+  display: none;
+}
+.terminal-key {
+  flex: 0 0 auto;
+  min-width: 42px;
+  height: 36px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+.terminal-key:active:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--text);
+}
+.terminal-key:disabled {
+  opacity: 0.4;
+}
+.is-mobile .editor-bar,
+.is-mobile .preview-bar,
+.is-mobile .preview-mode-bar {
+  flex-wrap: wrap;
+}
+.is-mobile .inspector-scroll {
+  padding: 12px;
+}
+
+/* Settings: a full-screen sheet with the sections as a strip across the top. */
+.is-mobile .modal-backdrop {
+  padding: 0;
+  align-items: stretch;
+  backdrop-filter: none;
+}
+.is-mobile .modal-card {
+  max-width: none !important;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.is-mobile .modal-split {
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  max-height: none;
+}
+.is-mobile .modal-nav {
+  flex-direction: row;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 8px 10px;
+  border-right: none;
+  border-bottom: 1px solid var(--border);
+}
+.is-mobile .modal-nav::-webkit-scrollbar {
+  display: none;
+}
+.is-mobile .modal-nav-btn {
+  flex-shrink: 0;
+  padding: 9px 12px;
+  font-size: 13px;
+}
+.is-mobile .modal-content {
+  padding: 14px;
+}
+.is-mobile .modal-footer {
+  flex-wrap: wrap;
+  padding: 10px 14px max(10px, env(safe-area-inset-bottom, 0px));
+}
+.is-mobile .field input,
+.is-mobile .field select {
+  padding: 10px;
+}
+.is-mobile .field-note {
+  font-size: 12px;
+}
+
+/* Command palette: a card under the top edge, not a full sheet. */
+.is-mobile .palette-backdrop {
+  padding: max(10px, env(safe-area-inset-top, 0px)) 10px 10px;
+  align-items: flex-start;
+}
+.is-mobile .palette-backdrop .modal-card {
+  height: auto;
+  max-height: 100%;
+  padding-top: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+}
+
+/* Toasts sit above the bottom bar. */
+.is-mobile .toast-stack {
+  left: 12px;
+  right: 12px;
+  bottom: calc(var(--nav-total) + 10px);
+  align-items: center;
+}
+
+/* Phone refinements found in the rendered layout */
+.is-mobile .composer-textarea::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.is-mobile .terminal-toolbar > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.is-mobile .terminal-toolbar .btn-xs {
+  padding: 7px 8px;
+}
+/* Settings on a phone: fields never push the sheet sideways. */
+.is-mobile .modal-content {
+  overflow-x: hidden;
+}
+.is-mobile .field {
+  min-width: 0;
+}
+.is-mobile .field input,
+.is-mobile .field select {
+  width: 100%;
+  min-width: 0;
+}
+.is-mobile .auth-row {
+  gap: 10px;
+}
+.is-mobile .auth-row-label {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  min-width: 0;
+}
+/* Keyboard shortcuts mean nothing without a keyboard. */
+.is-mobile .kbd-hint {
+  display: none;
+}
+.is-mobile .modal-footer {
+  justify-content: flex-end;
+}
+
+/* A phone held sideways: a shorter bar with the label beside the icon. */
+@media (max-height: 500px) {
+  .t3-shell.is-mobile {
+    --nav-h: 44px;
+  }
+  .mobile-nav-item {
+    flex-direction: row;
+    gap: 6px;
+  }
+  .mobile-nav-icon {
+    width: 34px;
+  }
+  .is-mobile .thread-header {
+    height: 46px;
+  }
+}
+
+/* =========================
+   First-run setup and the phone boot prompt
+   ========================= */
+.setup-screen {
+  height: 100dvh;
+  overflow-y: auto;
+  display: flex;
+  justify-content: center;
+  padding: clamp(28px, 9vh, 96px) max(20px, env(safe-area-inset-right, 0px)) 40px
+    max(20px, env(safe-area-inset-left, 0px));
+  background: var(--bg);
+}
+.setup-column {
+  width: 100%;
+  max-width: 520px;
+  height: max-content;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+.setup-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+.setup-head .t3-logo {
+  width: 32px;
+  height: 32px;
+  font-size: 13px;
+}
+.setup-title {
+  margin: 4px 0 0;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  color: var(--text);
+  text-wrap: balance;
+}
+.setup-lede {
+  margin: -4px 0 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  max-width: 46ch;
+}
+
+.setup-group {
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+.setup-group legend {
+  padding: 0;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.setup-list {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+.setup-list > * + * {
+  border-top: 1px solid var(--border);
+}
+.setup-option-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 14px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.setup-option-head:hover {
+  background: var(--bg-surface);
+}
+.setup-option-head input,
+.setup-check input {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.setup-option-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.setup-option-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.setup-option-meta {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.setup-option-size {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  padding-top: 2px;
+}
+.setup-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 14px 14px 42px;
+}
+
+.setup-segment {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.setup-segment button {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.setup-segment button:hover:not(:disabled):not(.on) {
+  color: var(--text);
+}
+.setup-segment button.on {
+  background: var(--bg-active);
+  color: var(--text);
+}
+.setup-segment button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.setup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.setup-field input {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  outline: none;
+}
+.setup-field input::placeholder {
+  color: var(--text-dim);
+}
+.setup-note {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.setup-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.setup-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.setup-actions .btn {
+  padding: 9px 16px;
+  font-size: 13.5px;
+  border-radius: 9px;
+}
+.setup-actions + .setup-note {
+  margin-top: -14px;
+}
+
+/* Progress */
+.setup-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+.setup-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 14px;
+}
+.setup-step + .setup-step {
+  border-top: 1px solid var(--border);
+}
+.setup-step-icon {
+  display: inline-flex;
+  padding-top: 2px;
+  color: var(--text-secondary);
+}
+.setup-step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.setup-step-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.setup-step.active .setup-step-label,
+.setup-step.done .setup-step-label,
+.setup-step.error .setup-step-label {
+  color: var(--text);
+}
+.setup-step-detail {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.setup-bar {
+  display: block;
+  height: 4px;
+  margin-top: 5px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+.setup-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--text);
+  transition: width 0.2s linear;
+}
+.setup-error {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--red);
+  background: var(--red-soft);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.setup-error-note {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.setup-screen :focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+.setup-field input:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+@media (max-width: 760px) {
+  .setup-title {
+    font-size: 22px;
+  }
+  /* iOS zooms the page when a focused field is under 16px. */
+  .setup-field input {
+    font-size: 16px;
+  }
+  .setup-option-body {
+    padding-left: 14px;
+  }
+  .setup-segment button {
+    padding: 9px 12px;
+  }
+  .setup-actions .btn {
+    padding: 12px 18px;
+  }
+  .setup-primary {
+    flex: 1;
+  }
+}

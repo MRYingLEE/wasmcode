@@ -50,6 +50,9 @@ interface AgentChatProps {
   modelCatalog: DriverModelCatalog;
   authStatus: CliAuthStatus;
   workspaceFiles: string[];
+  /** True when /workspace holds the demo project, which the starter tasks are written for. */
+  demoProject: boolean;
+  onLoadDemoProject: () => void;
   frozenVm: FrozenVmInfo | null;
   pendingApprovalId: string | null;
   sidebarOpen: boolean;
@@ -251,6 +254,8 @@ export function AgentChat({
   modelCatalog,
   authStatus,
   workspaceFiles,
+  demoProject,
+  onLoadDemoProject,
   frozenVm,
   pendingApprovalId,
   sidebarOpen,
@@ -398,7 +403,7 @@ export function AgentChat({
       <header className="thread-header">
         <div className="thread-header-left">
           {!sidebarOpen && (
-            <button className="btn-icon" onClick={onOpenSidebar} title="Show sidebar (⌘B)">
+            <button className="btn-icon" onClick={onOpenSidebar} title="Show sidebar (⌘B)" aria-label="Show sidebar">
               <PanelLeftOpen size={15} />
             </button>
           )}
@@ -426,6 +431,8 @@ export function AgentChat({
                 fontWeight: 600,
                 color: "var(--text)",
                 width: 220,
+                maxWidth: "100%",
+                minWidth: 0,
                 outline: "none",
               }}
             />
@@ -478,7 +485,7 @@ export function AgentChat({
           </button>
 
           <button
-            className={`btn-icon ${drawerOpen && activeDrawerTab === "changes" ? "active" : ""}`}
+            className={`btn-icon drawer-toggle ${drawerOpen && activeDrawerTab === "changes" ? "active" : ""}`}
             onClick={() => onToggleDrawerTab("changes")}
             title="Changes & Git Diff"
           >
@@ -487,7 +494,7 @@ export function AgentChat({
           </button>
 
           <button
-            className={`btn-icon ${drawerOpen && activeDrawerTab === "terminal" ? "active" : ""}`}
+            className={`btn-icon drawer-toggle ${drawerOpen && activeDrawerTab === "terminal" ? "active" : ""}`}
             onClick={() => onToggleDrawerTab("terminal")}
             title="Terminal (⌘J)"
           >
@@ -495,7 +502,7 @@ export function AgentChat({
           </button>
 
           <button
-            className={`btn-icon ${drawerOpen && activeDrawerTab === "editor" ? "active" : ""}`}
+            className={`btn-icon drawer-toggle ${drawerOpen && activeDrawerTab === "editor" ? "active" : ""}`}
             onClick={() => onToggleDrawerTab("editor")}
             title="File Editor"
           >
@@ -503,7 +510,7 @@ export function AgentChat({
           </button>
 
           <button
-            className={`btn-icon ${drawerOpen && activeDrawerTab === "preview" ? "active" : ""}`}
+            className={`btn-icon drawer-toggle ${drawerOpen && activeDrawerTab === "preview" ? "active" : ""}`}
             onClick={() => onToggleDrawerTab("preview")}
             title="Web Preview (AF_VSOCK)"
           >
@@ -511,7 +518,7 @@ export function AgentChat({
           </button>
 
           <button
-            className={`btn-icon ${drawerOpen && activeDrawerTab === "inspector" ? "active" : ""}`}
+            className={`btn-icon drawer-toggle ${drawerOpen && activeDrawerTab === "inspector" ? "active" : ""}`}
             onClick={() => onToggleDrawerTab("inspector")}
             title="Sandbox & Control Plane"
           >
@@ -614,31 +621,41 @@ export function AgentChat({
                 </span>
               </div>
 
-              <h1 className="empty-heading">What are we building in WASMCode?</h1>
-              <p className="empty-sub">
-                Running a real <strong>Linux 7.3 aarch64 kernel in WebAssembly</strong> with Python 3.14,
-                Node 24, GCC 15, Git and Ripgrep, the vendors&apos; own Claude Code &amp; Codex CLIs (installed
-                on demand from npm), guest{" "}
-                <code>wc-render</code> live canvas, RAM freeze/resume, and per-turn time-travel rewind.
-                <br />
-                <span style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
-                  UI inspired by T3 Code · Powered by unkernel
-                </span>
-              </p>
-
-              <div className="starter-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
-                {STARTER_PROMPTS.map((item) => (
-                  <button
-                    key={item.title}
-                    className="starter-card"
-                    disabled={!ready}
-                    onClick={() => submit(item.prompt)}
-                  >
-                    <span className="starter-card-title">{item.title}</span>
-                    <span className="starter-card-desc">{item.desc}</span>
-                  </button>
-                ))}
-              </div>
+              {demoProject ? (
+                <>
+                  <h1 className="empty-heading">Try the demo project</h1>
+                  <p className="empty-sub">
+                    /workspace holds a small Python repo with a failing test. Pick a task, or ask for something else.
+                  </p>
+                  <div className="starter-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+                    {STARTER_PROMPTS.map((item) => (
+                      <button
+                        key={item.title}
+                        className="starter-card"
+                        disabled={!ready}
+                        onClick={() => submit(item.prompt)}
+                      >
+                        <span className="starter-card-title">{item.title}</span>
+                        <span className="starter-card-desc">{item.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <h1 className="empty-heading">What should we build?</h1>
+                  <p className="empty-sub">
+                    {workspaceFiles.length === 0
+                      ? "/workspace is empty. Open a folder or drop files from the sidebar, or ask for something from scratch."
+                      : `${workspaceFiles.length} ${workspaceFiles.length === 1 ? "file" : "files"} in /workspace.`}
+                  </p>
+                  {workspaceFiles.length === 0 && (
+                    <button className="btn btn-xs" disabled={isRunning} onClick={onLoadDemoProject}>
+                      Load the demo project
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           ) : (
             thread.messages.map((msg, msgIdx) => {

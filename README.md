@@ -43,12 +43,18 @@ Heavy compiles and large test suites run much slower than on your own machine, b
 
 You need Chrome or Edge 137+, Firefox 153+, or Safari 27+, on a desktop. The VM depends on WebAssembly JSPI.
 
-1. Open the page and wait for the terminal prompt.
-2. Click a starter prompt. The demo agent runs a scripted turn in the VM, with no key.
-3. To use a real model, open **Settings**, then **Providers**, and add a key.
-4. To use the real CLIs, click **Install** next to Claude Code or Codex in the same tab. Then pick **Claude CLI** or **Codex CLI** under the chat box.
+A first visit opens a setup screen. Nothing downloads until you click **Boot Linux**.
 
-The CLIs can also sign in with your subscription (`claude auth login`, `codex login`). That path needs guest networking, which needs a Wisp relay. Read [Guest networking](#guest-networking).
+1. Check **Claude Code**, **Codex**, or both. Setup installs each one from npm after the VM boots.
+2. For each agent, choose **API key** and paste a key, or choose the subscription option.
+3. Choose **Empty workspace**, or **Demo project** for a small Python repo with a failing test. With no agent checked, a scripted agent fixes the demo and needs no key.
+4. Click **Boot Linux**.
+
+You then land in an empty thread on the agent you chose. **Skip setup** boots the VM with nothing installed, and you can add agents and keys later in **Settings**, then **Providers**. Add `?setup` to the URL to see the setup screen again.
+
+On a phone, later visits ask before they boot the VM, because a boot can download the Linux image again.
+
+The subscription option runs `claude auth login` or `codex login` in the terminal. It needs guest networking, which needs a Wisp relay, so setup disables it on a build that has none. Read [Guest networking](#guest-networking).
 
 ## How your API key is handled
 
@@ -117,6 +123,7 @@ Programs in the VM can drive the workbench through these commands, which are on 
 - Docker, KVM, and raw ICMP do not work in the guest.
 - Opening a folder from disk and writing a reviewed diff back to it needs the File System Access API, which only Chromium browsers have. Other browsers fall back to upload and to `.patch` or `.tar.gz` download.
 - Two tabs that share one VM disk are untested. Use one tab per browser profile.
+- Phones get a single-pane layout with a bottom bar and extra terminal keys. The layout is tested in Chromium with touch emulation. The VM is untested on real phone browsers, and a first visit still downloads about 86 MB.
 
 ## Run it locally
 

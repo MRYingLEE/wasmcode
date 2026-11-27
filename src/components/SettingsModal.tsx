@@ -169,8 +169,8 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <div className="auth-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
+                    <span className="auth-row-label" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <span className="driver-pill claude-cli">claude</span>
                       {authStatus.claudeLoggedIn ? (
                         <span style={{ color: "var(--green)", display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -196,8 +196,8 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <div className="auth-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
+                    <span className="auth-row-label" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <span className="driver-pill codex-cli">codex</span>
                       {authStatus.codexLoggedIn ? (
                         <span style={{ color: "var(--green)", display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -552,7 +552,7 @@ export function SettingsModal({
         </div>
 
         <div className="modal-footer">
-          <span className="field-note">Shortcuts: ⌘K Palette · ⌘B Sidebar · ⌘J Terminal · ⌘, Settings</span>
+          <span className="field-note kbd-hint">Shortcuts: ⌘K Palette · ⌘B Sidebar · ⌘J Terminal · ⌘, Settings</span>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn" onClick={onClose}>
               Cancel

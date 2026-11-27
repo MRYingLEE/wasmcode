@@ -14,6 +14,8 @@ interface TerminalViewProps {
   visible: boolean;
   palette: TerminalPalette;
   onExposeSend?: (sendFn: (cmd: string) => void) => void;
+  /** Called each time a shell is attached and can take input. */
+  onReady?: () => void;
 }
 
 export function TerminalView({
@@ -23,7 +25,10 @@ export function TerminalView({
   visible,
   palette,
   onExposeSend,
+  onReady,
 }: TerminalViewProps) {
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -141,6 +146,7 @@ export function TerminalView({
         term.writeln(
           `\x1b[90m● Alpine Linux 3.24 (aarch64 · wasm) · /workspace · ${cliNote}\x1b[0m\r\n`
         );
+        onReadyRef.current?.();
 
         const reader = pty.output.getReader();
         while (!cancelled) {

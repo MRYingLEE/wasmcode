@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Activity,
   Download,
   ExternalLink,
@@ -58,6 +62,7 @@ interface WorkspacePaneProps {
   proxyLogs: ProxyLogEntry[];
   terminalPalette: TerminalPalette;
   onRegisterTerminalSender?: (fn: (cmd: string) => void) => void;
+  onTerminalReady?: () => void;
   onTabChange: (tab: WorkbenchTab) => void;
   onPreviewModeChange: (mode: "http" | "canvas") => void;
   onSelectCanvasId: (id: string) => void;
@@ -81,6 +86,21 @@ rows = "".join(f"""<div style="margin:12px 0"><div style="display:flex;justify-c
 print(f"""<!doctype html><html><body style="margin:0;padding:24px;background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif"><h2 style="margin:0 0 6px">WASMCode Live Canvas</h2><p style="margin:0 0 18px;color:#a1a1aa;font-size:13px">Piped directly from Python inside WebAssembly via <code>wc-render</code></p>{rows}</body></html>""")
 ' | wc-render "Wasm Toolchain Dashboard"\n`;
 
+const TERMINAL_KEYS: Array<{ label?: string; icon?: typeof ArrowUp; name: string; seq: string }> = [
+  { label: "esc", name: "Escape", seq: "\x1b" },
+  { label: "tab", name: "Tab", seq: "\t" },
+  { label: "^C", name: "Control C", seq: "\x03" },
+  { label: "^D", name: "Control D", seq: "\x04" },
+  { icon: ArrowUp, name: "Up", seq: "\x1b[A" },
+  { icon: ArrowDown, name: "Down", seq: "\x1b[B" },
+  { icon: ArrowLeft, name: "Left", seq: "\x1b[D" },
+  { icon: ArrowRight, name: "Right", seq: "\x1b[C" },
+  { label: "|", name: "Pipe", seq: "|" },
+  { label: "/", name: "Slash", seq: "/" },
+  { label: "-", name: "Dash", seq: "-" },
+  { label: "~", name: "Tilde", seq: "~" },
+];
+
 export function WorkspacePane({
   width,
   sandbox,
@@ -103,6 +123,7 @@ export function WorkspacePane({
   proxyLogs,
   terminalPalette,
   onRegisterTerminalSender,
+  onTerminalReady,
   onTabChange,
   onPreviewModeChange,
   onSelectCanvasId,
@@ -336,7 +357,24 @@ export function WorkspacePane({
             visible={activeTab === "terminal"}
             palette={terminalPalette}
             onExposeSend={bindTermSend}
+            onReady={onTerminalReady}
           />
+          {/* Keys a phone keyboard lacks. Shown only in the phone layout. */}
+          <div className="terminal-keys" role="toolbar" aria-label="Terminal keys">
+            {TERMINAL_KEYS.map((k) => (
+              <button
+                key={k.name}
+                className="terminal-key"
+                aria-label={k.name}
+                disabled={telemetry.status !== "ready"}
+                // Keep focus in the terminal so the on-screen keyboard stays open.
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => sendToTermRef.current?.(k.seq)}
+              >
+                {k.icon ? <k.icon size={15} /> : k.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {activeTab === "changes" && (

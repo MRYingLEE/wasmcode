@@ -293,7 +293,7 @@ export class SandboxKernel {
       onLog: (line) => this.pushLog(line),
     });
     this.apiBridge = new HostVsockApiBridge(() => this.settingsGetter());
-    this.seedStarterFiles();
+    this.seedEmptyWorkspace();
     this.telemetry = {
       status: "idle",
       stage: "Not booted",
@@ -676,8 +676,17 @@ export class SandboxKernel {
     return this.apiBridge.onLogs(fn);
   }
 
-  private seedStarterFiles() {
-    this.storage.seedFiles(STARTER_FILES, null);
+  /** A new or reset sandbox starts with an empty /workspace. */
+  private seedEmptyWorkspace() {
+    this.storage.seedFiles({}, null);
+  }
+
+  /**
+   * Replace /workspace with the demo project: a small Python repo with a failing
+   * test. Works before boot (it fills the in-memory tree the VM mounts) and after.
+   */
+  public loadDemoWorkspace(): Promise<number> {
+    return this.restoreFullWorkspaceState(STARTER_FILES, { ...STARTER_FILES }, null);
   }
 
   public hydrateFromPersistence(opts?: {
@@ -1035,7 +1044,7 @@ export class SandboxKernel {
     if (opts?.wipeLinuxDisk) {
       await resetDataDisk({ name: LINUX_DATA_DISK_NAME }).catch(() => {});
     }
-    await this.storage.reset(() => this.seedStarterFiles(), opts?.initialSnapshotLabel);
+    await this.storage.reset(() => this.seedEmptyWorkspace(), opts?.initialSnapshotLabel);
     await this.boot(opts ?? this.currentOptions);
   }
 

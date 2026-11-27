@@ -268,7 +268,7 @@ export function CommandPalette({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose} style={{ alignItems: "flex-start", paddingTop: "12vh" }}>
+    <div className="modal-backdrop palette-backdrop" onClick={onClose}>
       <div
         className="modal-card"
         style={{ maxWidth: 540 }}
