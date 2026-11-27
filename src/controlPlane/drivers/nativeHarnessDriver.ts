@@ -1,4 +1,5 @@
 import { runAgentTurn } from "../../agent/agentLoop";
+import { resolveNativeHarnessCredential } from "../credentials";
 import type { DriverTurnParams, DriverTurnResult, ProviderDriver } from "./types";
 
 /**
@@ -13,15 +14,12 @@ export class NativeHarnessDriver implements ProviderDriver {
     const { thread, userInput, sandbox, settings, signal, onMessageUpsert, onRequestApproval, onAllowSession } =
       params;
 
+    const cred = resolveNativeHarnessCredential(settings);
     const effectiveSettings = {
       ...settings,
       model: thread.model || settings.model,
-      apiKey:
-        settings.provider === "anthropic"
-          ? settings.anthropicApiKey || settings.apiKey
-          : settings.provider === "openai"
-          ? settings.openaiApiKey || settings.apiKey
-          : settings.apiKey,
+      apiKey: cred?.apiKey ?? "",
+      baseUrl: cred?.baseUrl ?? settings.baseUrl,
     };
 
     const nextHistory = await runAgentTurn({

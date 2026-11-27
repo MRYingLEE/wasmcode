@@ -36,9 +36,8 @@ import {
   clearPersistedConversation,
   clearPersistedSnapshots,
   clearPersistedThreads,
-  loadPersistedSnapshots,
   loadPersistedThreads,
-  savePersistedSnapshots,
+  onStorageWarning,
   savePersistedThreads,
 } from "./sandbox/persistence";
 import {
@@ -67,6 +66,18 @@ import type {
 
 const SETTINGS_STORAGE_KEY = "t3code-browser:settings:v4";
 
+/**
+ * unkernel's default Wisp relay accepts a fixed list of origins, so a deployed
+ * build without its own relay starts air-gapped instead of with networking that
+ * cannot connect. The agent CLIs and the key bridge work either way.
+ */
+function defaultNetworkEnabled(): boolean {
+  if ((import.meta.env.VITE_WISP_URL as string | undefined)?.trim()) return true;
+  if (typeof window === "undefined") return true;
+  const host = window.location.hostname;
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
 const DEFAULT_SETTINGS: AgentSettings = {
   provider: "demo",
   apiKey: "",
@@ -75,7 +86,8 @@ const DEFAULT_SETTINGS: AgentSettings = {
   model: "demo-scripted",
   baseUrl: "",
   permissionMode: "auto",
-  enableNetwork: true,
+  enableNetwork: defaultNetworkEnabled(),
+  wispUrl: "",
   memoryMiB: 1024,
   cpus: "auto",
   distro: "alpine-dev",
@@ -419,13 +431,14 @@ export function App() {
       onRenderArtifact: handlePushCanvasArtifact,
       onToast: (msg) => pushToast(msg),
       onCreateSnapshot: (label) => {
-        const snap = sandboxKernel.createWorkspaceSnapshot(label);
-        setSnapshots((prev) => {
-          const next = [...prev, snap].slice(-30);
-          void savePersistedSnapshots(next);
-          return next;
-        });
-        pushToast(`Saved checkpoint: ${label}`);
+        void sandboxKernel
+          .createWorkspaceSnapshot(label)
+          .then(() => {
+            pushToast(`Saved checkpoint: ${label}`);
+          })
+          .catch((err) => {
+            pushToast(`Snapshot failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
       },
       onSelectTheme: (themeId) => {
         const all = [...BUILT_IN_THEMES, ...themeStateRef.current.customThemes];
@@ -448,26 +461,29 @@ export function App() {
 
     const unsubTelemetry = sandboxKernel.onTelemetry(setTelemetry);
     const unsubPersistence = sandboxKernel.onPersistence((s) => setPersistenceStatus(s));
+    const unsubSnapshots = sandboxKernel.onSnapshots(setSnapshots);
     const unsubFs = sandboxKernel.onFsChange(refreshWorkspaceView);
     const unsubLog = sandboxKernel.onLog(() => setLogs([...sandboxKernel.getLogs()]));
     const unsubProxy = sandboxKernel.onProxyLogs(setProxyLogs);
     const unsubHostCmds = sandboxKernel.onHostCommandLogs(setHostCommandLogs);
+    const unsubStorageWarn = onStorageWarning((ev) => {
+      pushToast(ev.message);
+    });
 
     (async () => {
-      const [wsInfo, savedSnaps, savedThreads] = await Promise.all([
-        sandboxKernel.hydrateFromPersistence(),
-        loadPersistedSnapshots(),
+      const [wsInfo, savedThreads] = await Promise.all([
+        sandboxKernel.hydrateFromPersistence({ createInitialSnapshotLabel: "Initial workspace" }),
         loadPersistedThreads(),
       ]);
 
-      refreshWorkspaceView();
-      if (savedSnaps && savedSnaps.length > 0) {
-        setSnapshots(savedSnaps);
-      } else {
-        const initSnap = sandboxKernel.createWorkspaceSnapshot("Initial workspace");
-        setSnapshots([initSnap]);
-        void savePersistedSnapshots([initSnap]);
+      if (wsInfo.error) {
+        pushToast(wsInfo.error.message);
       }
+      if (wsInfo.snapshotError) {
+        pushToast(wsInfo.snapshotError.message);
+      }
+
+      refreshWorkspaceView();
 
       if (savedThreads && savedThreads.length > 0) {
         setThreads(savedThreads);
@@ -488,6 +504,7 @@ export function App() {
           memoryMiB: initial.memoryMiB,
           cpus: initial.cpus,
           enableNetwork: initial.enableNetwork,
+          wispUrl: initial.wispUrl,
           distro: initial.distro,
           persistLinuxDisk: initial.persistLinuxDisk,
           enableRealClis: initial.enableRealClis,
@@ -499,12 +516,14 @@ export function App() {
     return () => {
       unsubTelemetry();
       unsubPersistence();
+      unsubSnapshots();
       unsubFs();
       unsubLog();
       unsubProxy();
       unsubHostCmds();
+      unsubStorageWarn();
     };
-  }, [refreshWorkspaceView]);
+  }, [pushToast, refreshWorkspaceView]);
 
   const appendSystemMessage = useCallback(
     (threadId: string, text: string) => {
@@ -550,6 +569,7 @@ export function App() {
           memoryMiB: next.memoryMiB,
           cpus: next.cpus,
           enableNetwork: next.enableNetwork,
+          wispUrl: next.wispUrl,
           distro: next.distro,
           persistLinuxDisk: next.persistLinuxDisk,
           enableRealClis: next.enableRealClis,
@@ -656,19 +676,27 @@ export function App() {
     updateThread(activeThread.id, (t) => ({ ...t, model, updatedAt: Date.now() }));
   };
 
-  const handleCreateSnapshot = (customLabel?: string) => {
+  const handleCreateSnapshot = async (customLabel?: string) => {
     const label = customLabel || `Snapshot #${snapshots.length + 1} (${new Date().toLocaleTimeString()})`;
-    const snap = sandboxKernel.createWorkspaceSnapshot(label);
-    const next = [...snapshots, snap].slice(-30);
-    setSnapshots(next);
-    void savePersistedSnapshots(next);
-    pushToast(`Saved ${label}`);
-    return snap;
+    try {
+      const snap = await sandboxKernel.createWorkspaceSnapshot(label);
+      pushToast(`Saved ${label}`);
+      return snap;
+    } catch (err) {
+      pushToast(`Snapshot failed: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   };
 
   const handleRestoreSnapshot = async (snap: WorkspaceSnapshot) => {
-    await sandboxKernel.restoreWorkspaceSnapshot(snap);
-    pushToast(`Rewound to "${snap.label}"`);
+    try {
+      await sandboxKernel.restoreWorkspaceSnapshot(snap, {
+        backupLabel: `Before rewind (${new Date().toLocaleTimeString()})`,
+      });
+      pushToast(`Rewound to "${snap.label}" (undoable via "Before rewind")`);
+    } catch (err) {
+      pushToast(`Rewind failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleFreezeVm = async () => {
@@ -706,17 +734,34 @@ export function App() {
     pushToast(`Exported ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB .kwvm RAM image`);
   };
 
-  const handleExportCapsule = () => {
-    const capsule = createSandboxCapsule({
-      repoName,
-      themeId: activeTheme.id,
-      files: sandboxKernel.flattenWorkspaceFiles(),
-      baseline: sandboxKernel.getWorkspaceBaseline(),
-      snapshots,
-      threads: threadsRef.current,
-    });
-    const filename = downloadSandboxCapsule(capsule);
-    pushToast(`Exported portable capsule ${filename}`);
+  const handleExportCapsule = async () => {
+    try {
+      const files = await sandboxKernel.captureWorkspaceEntries({ includeGit: false });
+      const currentSnapshots = sandboxKernel.getSnapshots();
+      const resolvedMap = new Map<string, Record<string, import("./types").WorkspaceEntry>>();
+      for (const s of currentSnapshots) {
+        resolvedMap.set(s.id, await sandboxKernel.resolveSnapshotEntriesAsync(s));
+      }
+      const capsule = createSandboxCapsule({
+        repoName,
+        themeId: activeTheme.id,
+        files,
+        baseline: sandboxKernel.getWorkspaceBaseline(),
+        snapshots: currentSnapshots,
+        resolveSnapshotEntries: (s) => {
+          const resolved = resolvedMap.get(s.id);
+          if (!resolved) {
+            throw new Error(`Missing resolved entries for snapshot "${s.label}" (${s.id})`);
+          }
+          return resolved;
+        },
+        threads: threadsRef.current,
+      });
+      const filename = downloadSandboxCapsule(capsule);
+      pushToast(`Exported portable capsule ${filename}`);
+    } catch (err) {
+      pushToast(`Capsule export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleImportCapsuleFile = async (file: File) => {
@@ -729,8 +774,7 @@ export function App() {
         capsule.repoName
       );
       if (capsule.snapshots.length > 0) {
-        setSnapshots(capsule.snapshots);
-        void savePersistedSnapshots(capsule.snapshots);
+        await sandboxKernel.ingestSnapshots(capsule.snapshots);
       }
       if (capsule.threads.length > 0) {
         setThreads(capsule.threads);
@@ -797,15 +841,14 @@ export function App() {
       memoryMiB: settings.memoryMiB,
       cpus: settings.cpus,
       enableNetwork: settings.enableNetwork,
+      wispUrl: settings.wispUrl,
       distro: settings.distro,
       persistLinuxDisk: settings.persistLinuxDisk,
       enableRealClis: settings.enableRealClis,
       wipeLinuxDisk,
+      initialSnapshotLabel: "Fresh workspace",
     });
     setBootNonce((n) => n + 1);
-    const freshSnap = sandboxKernel.createWorkspaceSnapshot("Fresh workspace");
-    setSnapshots([freshSnap]);
-    void savePersistedSnapshots([freshSnap]);
     setSelectedFile("/workspace/src/log_analyzer.py");
     setShowSettings(false);
     pushToast("Fresh sandbox ready");
@@ -830,10 +873,7 @@ export function App() {
       localDirHandleRef.current = result.handle;
       setHasLocalHandle(true);
       const count = await sandboxKernel.replaceWorkspaceWithFiles(result.files, result.name);
-      const snap = sandboxKernel.createWorkspaceSnapshot(`Opened ${result.name}`);
-      const nextSnaps = [...snapshots, snap];
-      setSnapshots(nextSnaps);
-      void savePersistedSnapshots(nextSnaps);
+      await sandboxKernel.createWorkspaceSnapshot(`Opened ${result.name}`);
 
       const firstPath = Object.keys(result.files).sort()[0];
       if (firstPath) setSelectedFile(`/workspace/${firstPath}`);
@@ -848,12 +888,9 @@ export function App() {
     localDirHandleRef.current = null;
     setHasLocalHandle(false);
     const { count, repoName: importedName } = await sandboxKernel.importLocalFiles(files);
-    const snap = sandboxKernel.createWorkspaceSnapshot(
+    await sandboxKernel.createWorkspaceSnapshot(
       importedName ? `Imported ${importedName}` : "Imported files"
     );
-    const nextSnaps = [...snapshots, snap];
-    setSnapshots(nextSnaps);
-    void savePersistedSnapshots(nextSnaps);
     pushToast(`Imported ${count} files into /workspace`);
   };
 
@@ -920,7 +957,7 @@ export function App() {
       return;
     }
     if (trimmed === "/snapshot") {
-      handleCreateSnapshot();
+      await handleCreateSnapshot();
       return;
     }
     if (trimmed === "/freeze") {
@@ -928,7 +965,7 @@ export function App() {
       return;
     }
     if (trimmed === "/capsule") {
-      handleExportCapsule();
+      await handleExportCapsule();
       return;
     }
     if (trimmed === "/rewind") {
@@ -957,14 +994,9 @@ export function App() {
     }
 
     // Wasm Superpower: Zero-overhead automatic pre-turn workspace checkpoint for 1-click Rewind
-    const autoSnap = sandboxKernel.createWorkspaceSnapshot(
+    const autoSnap = await sandboxKernel.createWorkspaceSnapshot(
       `Before: ${trimmed.slice(0, 32)}${trimmed.length > 32 ? "…" : ""}`
     );
-    setSnapshots((prev) => {
-      const next = [...prev, autoSnap].slice(-30);
-      void savePersistedSnapshots(next);
-      return next;
-    });
 
     const userMsg: ChatMessage = {
       id: `user_${Date.now()}`,
@@ -1098,6 +1130,43 @@ export function App() {
         </div>
       )}
 
+      {telemetry.status === "error" && (
+        <div
+          role="alert"
+          style={{
+            position: "fixed",
+            top: 12,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 90,
+            width: "min(640px, calc(100vw - 32px))",
+            padding: "12px 14px",
+            borderRadius: 10,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--red)",
+            boxShadow: "var(--shadow-lg)",
+            display: "flex",
+            gap: 12,
+            alignItems: "flex-start",
+            fontSize: 12.5,
+            lineHeight: 1.5,
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontWeight: 600, color: "var(--red)" }}>The Linux VM did not start</div>
+            <div style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
+              {telemetry.error || telemetry.stage}
+            </div>
+            <div style={{ color: "var(--text-dim)", marginTop: 4 }}>
+              WASMCode needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+, or Safari 27+, on a desktop.
+            </div>
+          </div>
+          <button className="btn btn-xs" onClick={() => void handleResetSandbox(false)}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {sidebarOpen && (
         <>
           <ThreadSidebar
@@ -1227,6 +1296,15 @@ export function App() {
           themeState={themeState}
           authStatus={authStatus}
           modelCatalogs={modelCatalogs}
+          telemetry={telemetry}
+          onInstallAgentCli={async (id, opts) => {
+            await sandboxKernel.installAgentCli(id, opts);
+            void refreshModelsAndAuth(true);
+          }}
+          onRemoveAgentCli={async (id) => {
+            await sandboxKernel.removeAgentCli(id);
+            void refreshModelsAndAuth(true);
+          }}
           onThemeChange={handleThemeChange}
           onRefreshModels={() => void refreshModelsAndAuth(true)}
           onRunInTerminal={handleRunInTerminal}

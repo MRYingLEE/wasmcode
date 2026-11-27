@@ -431,8 +431,17 @@ export function ThreadSidebar({
             <span>{persistenceStatus === "saving" ? "Saving" : "IDB"}</span>
           </span>
 
-          {telemetry.agentsMounted && (
-            <span className="mini-pill" style={{ cursor: "default" }} title="Real arm64 claude & codex binaries ready">
+          {(telemetry.agentClis.claude || telemetry.agentClis.codex) && (
+            <span
+              className="mini-pill"
+              style={{ cursor: "default" }}
+              title={`Agent CLIs ready: ${[
+                telemetry.agentClis.claude ? "claude" : null,
+                telemetry.agentClis.codex ? "codex" : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}`}
+            >
               <span>CLIs</span>
             </span>
           )}

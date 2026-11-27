@@ -1,3 +1,4 @@
+import { resolveNativeHarnessCredential } from "../controlPlane/credentials";
 import type { AgentSettings } from "../types";
 import { AGENT_TOOLS } from "./tools";
 
@@ -32,15 +33,24 @@ export async function callLlmStream(opts: {
   if (settings.provider === "demo") {
     return runDemoTurn(opts.messages, settings, opts.onTextDelta);
   }
-  if (!settings.apiKey.trim() && settings.provider !== "custom") {
+  const cred = resolveNativeHarnessCredential(settings);
+  if (!cred) {
     throw new Error(
       `No API key configured for ${settings.provider}. Open Settings to add a key, or switch Provider to "Built-in Demo (No Key)".`
     );
   }
+  const resolvedOpts = {
+    ...opts,
+    settings: {
+      ...settings,
+      apiKey: cred.apiKey,
+      baseUrl: cred.baseUrl,
+    },
+  };
   if (settings.provider === "anthropic") {
-    return callAnthropicStream(opts);
+    return callAnthropicStream(resolvedOpts);
   }
-  return callOpenAiCompatStream(opts);
+  return callOpenAiCompatStream(resolvedOpts);
 }
 
 // ---- Anthropic Messages API (Direct Browser Access + SSE Streaming) ----
@@ -53,7 +63,7 @@ async function callAnthropicStream(opts: {
   signal: AbortSignal;
 }): Promise<LlmTurnResult> {
   const { settings, systemPrompt, messages, onTextDelta, signal } = opts;
-  const endpoint = (settings.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "") + "/v1/messages";
+  const endpoint = settings.baseUrl.replace(/\/+$/, "") + "/v1/messages";
 
   const apiMessages = messages.map((m) => {
     if (m.role === "user") {
@@ -187,11 +197,7 @@ async function callOpenAiCompatStream(opts: {
 }): Promise<LlmTurnResult> {
   const { settings, systemPrompt, messages, onTextDelta, signal } = opts;
 
-  const defaultBase =
-    settings.provider === "openrouter"
-      ? "https://openrouter.ai/api/v1"
-      : "https://api.openai.com/v1";
-  const endpoint = (settings.baseUrl || defaultBase).replace(/\/+$/, "") + "/chat/completions";
+  const endpoint = settings.baseUrl.replace(/\/+$/, "") + "/chat/completions";
 
   const apiMessages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
   for (const m of messages) {

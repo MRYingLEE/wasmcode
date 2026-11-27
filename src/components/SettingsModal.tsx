@@ -13,6 +13,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { DEFAULT_PROVIDER_BASE_URLS } from "../controlPlane/credentials";
 import type { CliAuthStatus, DriverModelCatalog } from "../controlPlane/modelDiscovery";
 import type { DriverKind } from "../controlPlane/contracts";
 import {
@@ -22,13 +23,21 @@ import {
   type AppearancePreference,
   type ThemeSettingsState,
 } from "../theme/themes";
-import type { AgentSettings, CpuPreference, DistroProfile, ProviderKind } from "../types";
+import type { AgentCliId, AgentInstallProgress } from "../sandbox/agentInstall";
+import type { AgentSettings, CpuPreference, DistroProfile, KernelTelemetry, ProviderKind } from "../types";
+import { AgentCliPanel } from "./AgentCliPanel";
 
 interface SettingsModalProps {
   settings: AgentSettings;
   themeState: ThemeSettingsState;
   authStatus: CliAuthStatus;
   modelCatalogs: Record<DriverKind, DriverModelCatalog>;
+  telemetry: KernelTelemetry;
+  onInstallAgentCli: (
+    id: AgentCliId,
+    opts: { onProgress: (p: AgentInstallProgress) => void; signal: AbortSignal }
+  ) => Promise<void>;
+  onRemoveAgentCli: (id: AgentCliId) => Promise<void>;
   onThemeChange: (next: ThemeSettingsState) => void;
   onRefreshModels: () => void;
   onRunInTerminal: (cmd: string) => void;
@@ -39,19 +48,14 @@ interface SettingsModalProps {
 
 type SettingsTab = "providers" | "appearance" | "sandbox" | "storage";
 
-const DEFAULT_URLS: Record<ProviderKind, string> = {
-  demo: "",
-  anthropic: "https://api.anthropic.com",
-  openai: "https://api.openai.com/v1",
-  openrouter: "https://openrouter.ai/api/v1",
-  custom: "http://localhost:11434/v1",
-};
-
 export function SettingsModal({
   settings,
   themeState,
   authStatus,
   modelCatalogs,
+  telemetry,
+  onInstallAgentCli,
+  onRemoveAgentCli,
   onThemeChange,
   onRefreshModels,
   onRunInTerminal,
@@ -70,7 +74,7 @@ export function SettingsModal({
     setDraft((prev) => ({
       ...prev,
       provider,
-      baseUrl: DEFAULT_URLS[provider],
+      baseUrl: provider === "demo" ? "" : DEFAULT_PROVIDER_BASE_URLS[provider],
     }));
   };
 
@@ -104,6 +108,7 @@ export function SettingsModal({
 
   const needsReboot =
     draft.enableNetwork !== settings.enableNetwork ||
+    draft.wispUrl !== settings.wispUrl ||
     draft.memoryMiB !== settings.memoryMiB ||
     draft.cpus !== settings.cpus ||
     draft.distro !== settings.distro ||
@@ -219,9 +224,17 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <div className="field-note" style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--green)" }}>
-                  <Shield size={12} />
-                  API keys stay strictly in host browser localStorage and inject via AF_VSOCK — never inside Linux.
+                <AgentCliPanel telemetry={telemetry} onInstall={onInstallAgentCli} onRemove={onRemoveAgentCli} />
+
+                <div className="field-note" style={{ display: "flex", alignItems: "flex-start", gap: 6, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                  <Shield size={13} color="var(--green)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    Host API keys stay in browser localStorage and are never readable from Linux memory,
+                    though guest processes can call allowlisted LLM endpoints through{" "}
+                    <code>127.0.0.1:4100</code> while the VM is running. In OAuth mode (
+                    <code>claude auth login</code> / <code>codex login</code>), OAuth tokens are stored
+                    inside the guest filesystem (and persisted in the IndexedDB ext4 overlay).
+                  </span>
                 </div>
 
                 <div className="field">
@@ -445,7 +458,7 @@ export function SettingsModal({
                     checked={draft.enableRealClis}
                     onChange={(e) => setDraft({ ...draft, enableRealClis: e.target.checked })}
                   />
-                  <span>Mount real arm64 Claude Code &amp; Codex CLIs at /opt/agents</span>
+                  <span>Mount the optional agents.erofs image at /opt/agents when this build hosts one</span>
                 </label>
 
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
@@ -456,6 +469,22 @@ export function SettingsModal({
                   />
                   <span>Enable Wisp Networking (required for OAuth login, pip, npm, apk)</span>
                 </label>
+
+                {draft.enableNetwork && (
+                  <div className="field">
+                    <label>Wisp Relay URL (optional — leave blank for build/default relay)</label>
+                    <input
+                      type="text"
+                      placeholder="wss://your-wisp-relay.example.com/ (default: unkernel relay)"
+                      value={draft.wispUrl}
+                      onChange={(e) => setDraft({ ...draft, wispUrl: e.target.value })}
+                    />
+                    <div className="field-note">
+                      The default public relay only accepts allowlisted origins. Custom deployments (including
+                      GitHub Pages) should configure their own Wisp server here or via <code>VITE_WISP_URL</code>.
+                    </div>
+                  </div>
+                )}
 
                 {needsReboot && (
                   <div className="field-note" style={{ color: "var(--amber)" }}>

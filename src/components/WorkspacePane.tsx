@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { ProxyLogEntry } from "../controlPlane/vsockApiBridge";
 import type { SandboxKernel } from "../sandbox/kernelManager";
+import { countSnapshotEntries } from "../sandbox/workspaceArchive";
 import type { TerminalPalette } from "../theme/themes";
 import type {
   CanvasArtifact,
@@ -699,7 +700,7 @@ export function WorkspacePane({
                     <div style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       <span style={{ color: "var(--text-secondary)" }}>{snap.label}</span>
                       <span style={{ color: "var(--text-dim)", marginLeft: 6, fontSize: 10.5 }}>
-                        {Object.keys(snap.files).length}f · {new Date(snap.createdAt).toLocaleTimeString()}
+                        {countSnapshotEntries(snap)}f · {new Date(snap.createdAt).toLocaleTimeString()}
                       </span>
                     </div>
                     <button

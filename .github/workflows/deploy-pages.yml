@@ -78,6 +78,7 @@ jobs:
           VITE_BASE_PATH: ${{ steps.pages_base.outputs.base }}
           VITE_DISTRO_BASE_URL: ${{ vars.VITE_DISTRO_BASE_URL }}
           VITE_AGENTS_DISK_URL: ${{ vars.VITE_AGENTS_DISK_URL }}
+          VITE_WISP_URL: ${{ vars.VITE_WISP_URL }}
         run: |
           npm run build
           touch dist/.nojekyll

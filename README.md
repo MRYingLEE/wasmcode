@@ -1,187 +1,176 @@
 # WASMCode
 
-**A 100% browser-native AI coding agent workbench running a real Linux 7.3 `aarch64` kernel in WebAssembly — zero Docker, zero backend servers, zero hosted compute.**
+WASMCode runs the Claude Code and Codex CLIs inside a Linux VM in a browser tab. There is no server-side sandbox. The kernel, the agent, and your files all live in the page.
 
-> **Inspiration & Credits**
-> - UI, multi-thread control-plane workflow, and obsidian monochrome design system inspired by **[T3 Code](https://github.com/pingdotgg/t3code)** by Ping Labs.
-> - Real Linux-in-WebAssembly kernel, SMP worker runtime, `AF_VSOCK`, 9p mounts, host commands, and RAM snapshots powered by **[`unkernel`](https://github.com/pithings/unkernel)**.
+Try it at [northcutted.github.io/wasmcode](https://northcutted.github.io/wasmcode/). The first visit downloads about 86 MB.
 
----
+![The WASMCode workbench: a chat thread with a diff on the left and a Linux terminal on the right](docs/screenshot.png)
 
-## What It Does
+*The built-in demo agent fixes a failing test without an API key. The terminal shows the vendor CLIs that the VM installed from npm.*
 
-Open a browser tab and immediately boot a multi-core **Linux 7.3.4 `aarch64`** machine with **Python 3.14, pip, Node 24, npm, GCC/G++ 15, Make, Git, Ripgrep, SQLite, jq, strace** — plus support for running the real official `aarch64-musl` **Claude Code CLI** and **OpenAI Codex Rust CLI**, or a fast **Browser Agent Harness** (Anthropic, OpenAI, OpenRouter, Ollama/LM Studio, or no-key Demo mode).
+The VM is [`unkernel`](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly. WASMCode is the agent workbench built on top of it.
 
-Everything executes **inside your browser tab** and persists locally in IndexedDB.
+## What unkernel does and what WASMCode adds
 
----
+`unkernel` does the hard part. It provides the Linux 7.3 kernel, the `aarch64` emulator, block devices, the 9p file mount, `AF_VSOCK`, ptys, RAM snapshots, and the Wisp network backend.
 
-## System Architecture
+WASMCode adds the parts that make it an agent workbench:
 
-```mermaid
-flowchart TB
-    subgraph Host["Browser Main Thread (React 19 + Vite)"]
-        UI["WASMCode Workbench UI<br/>Threads · Chat · Terminal · Editor · Diff · Live Canvas · VM"]
-        CP["Control Plane & Provider Drivers<br/>ClaudeCliDriver · CodexCliDriver · NativeHarnessDriver"]
-        DISC["Live Model Discovery<br/>codex app-server RPC · Anthropic /v1/models · OpenAI/OpenRouter"]
-        VSOCK_API["Host AF_VSOCK API Bridge (:4100)<br/>Injects API keys from host localStorage — keys never enter Linux"]
-        HCMD["Guest -> Browser Host Commands (:1020)<br/>wc-render · wc-open · wc-preview · wc-clip · wc-toast · wc-snapshot · wc-theme"]
-        IDB["IndexedDB Persistence<br/>Threads · /workspace · Diff Baseline · Snapshots · ext4 Overlay"]
-        FSA["File System Access API<br/>Open local folder & write back reviewed diffs"]
-    end
+- Three agent drivers run a turn: the `claude` binary, the `codex` binary, or a small agent loop in the page that calls Anthropic, OpenAI, OpenRouter, or a local model directly. A scripted demo agent needs no key.
+- A key bridge keeps your API key in the page. The CLIs in the VM talk to `127.0.0.1:4100`, and the page forwards only the endpoints they need to the provider that owns the key.
+- An installer downloads each vendor's own package from `registry.npmjs.org`, pipes it into `tar` in the VM, and checks the binary against a pinned SHA-256. This site hosts neither binary.
+- `/workspace` survives a reload. The page saves it to IndexedDB by content hash. Every agent turn starts with a snapshot, and you can rewind to that snapshot or undo the rewind.
+- The workbench has threads, chat, a terminal on a pty, an editor, a diff view, and a preview of web servers that run in the VM.
 
-    subgraph Worker["Web Worker(s) — Multi-Core Wasm Linux (unkernel)"]
-        K["Linux 7.3.4 aarch64 Kernel + MMU + kwemu JIT<br/>(SharedArrayBuffer + Atomics SMP)"]
-        ROOT["Root FS: alpine-dev.erofs<br/>Python 3.14 · Node 24 · GCC 15 · Git · rg · strace"]
-        AGENTS["/opt/agents: agents.erofs (Optional, Lazy Range)<br/>Real official arm64-musl claude & codex binaries"]
-        WS["/workspace (9p-over-AF_VSOCK)<br/>Live coherent MemoryFs synced to Explorer & Diff"]
-        NET["Guest Networking (Optional)<br/>Wisp WebSocket TLS Relay (OAuth, pip, npm, apk)"]
-    end
+The interface design follows [T3 Code](https://github.com/pingdotgg/t3code).
 
-    subgraph Static["Static Asset Hosting (Vite / GitHub Pages / R2 / S3)"]
-        ASSETS["unkernel.wasm · alpine.erofs · alpine-dev.erofs · agents.erofs<br/>Served via HTTP Range requests (+ coi-serviceworker.js on Pages)"]
-    end
+## What to expect
 
-    UI --> CP
-    CP --> DISC
-    CP <-->|"vm.spawn / vm.exec (stdio)"| K
-    VSOCK_API <-->|"AF_VSOCK :4100 (air-gapped key mode)"| K
-    HCMD <-->|"AF_VSOCK :1020 (/run/kw/bin/wc-*)"| K
-    IDB <-->|"Auto-save & ext4 block overlay"| K
-    FSA <-->|"Copy in / reviewed write-back"| WS
-    K --- ROOT
-    K --- AGENTS
-    K --- WS
-    K --- NET
-    ASSETS -.->|"HTTP Range 206 demand-paging"| ROOT
-    ASSETS -.->|"HTTP Range 206 (prefetch: false)"| AGENTS
-```
+These numbers come from a production build served like GitHub Pages, in Chrome 158 on a Mac.
 
----
-
-## How Key Subsystems Work
-
-### 1. Dual Authentication Modes (Air-Gapped API Key vs. OAuth over Wisp)
-
-```mermaid
-sequenceDiagram
-    participant CLI as Real claude / codex inside Wasm Linux
-    participant NC as Guest 127.0.0.1:4100 (AF_VSOCK forwarder)
-    participant Bridge as HostVsockApiBridge (Browser JS)
-    participant API as Anthropic / OpenAI API
-
-    alt Host API Key Mode (Works even Air-Gapped!)
-        CLI->>NC: POST /anthropic/v1/messages (dummy key)
-        NC->>Bridge: Raw HTTP over AF_VSOCK :4100
-        Bridge->>API: fetch() with real API key from host localStorage
-        API-->>Bridge: SSE stream
-        Bridge-->>NC: Streamed HTTP response
-        NC-->>CLI: Tokens & tool calls (real key NEVER enters Linux RAM)
-    else OAuth Subscription Mode (Wisp Enabled)
-        CLI->>API: Direct TLS over Wisp WebSocket relay (claude auth login / codex login)
-        API-->>CLI: OAuth tokens persisted in IndexedDB ext4 overlay
-    end
-```
-
-### 2. Guest → Browser Host Commands (`/run/kw/bin/wc-*`)
-
-Because Linux runs inside the same browser process via `unkernel`'s `commands` bridge over `AF_VSOCK` port `1020`, normal POSIX shell commands and AI agents inside Linux can control the host browser UI directly:
-
-| Command | What it does |
+| | |
 | :--- | :--- |
-| `wc-render [title\|file]` | Pipes HTML or SVG from stdin (or a `/workspace` file) directly into the sandboxed **Live Canvas** tab. |
-| `wc-open <path>` | Opens any `/workspace` file directly in the browser Editor drawer. |
-| `wc-preview <port\|url>` | Opens the Web Preview drawer over `AF_VSOCK` to a guest HTTP server (e.g. `wc-preview 8000`). |
-| `wc-clip [--paste]` | Bidirectional clipboard bridge between Wasm Linux and your host OS clipboard. |
-| `wc-snapshot [label]` | Creates an instant `/workspace` time-travel checkpoint from any shell script or agent step. |
-| `wc-toast <message...>` | Displays a native toast notification in the browser UI. |
-| `wc-theme <theme-id>` | Switches the UI and `xterm.js` terminal theme live (`obsidian`, `paper`, `tokyo-night`, `catppuccin-mocha`, `nord`, etc.). |
-| `wc-help` | Prints the guest-to-browser command reference. |
+| First visit | About 86 MB: 73 MB of the Linux image, 11 MB of kernel, and 1.8 MB of JavaScript. The image is 377 MiB and the VM fetches only the blocks it reads. |
+| Boot | About 1 second after the download, on 4 cores. |
+| Install Claude Code | A 176 MB download, about 40 seconds. |
+| Install Codex | A 179 MB download, about 35 seconds. |
+| Disk use with both CLIs | About 660 MB on the VM's disk, which the browser keeps in IndexedDB. |
+| Guest memory | 1024 MiB by default, 2048 MiB at most. |
 
-### 3. Wasm-Native Superpowers (Hard or Impossible Locally)
+Heavy compiles and large test suites run much slower than on your own machine, because the `aarch64` emulator is a JIT that itself runs in WebAssembly.
 
-- **Live Linux RAM Freeze & Instant Resume (`.kwvm`)**: Calls `vm.snapshot({ stop: true, dropCaches: true })` to freeze the entire live Linux kernel, RAM, CPU state, and running processes into memory — download as `.kwvm` or wake in milliseconds via `createKernel({ restore })` without cold-booting.
-- **Per-Turn Automatic Time-Travel Rewind**: Before every agent turn, WASMCode takes a zero-overhead `MemoryFs` snapshot of `/workspace`. Click **Rewind** on any prompt (or browse the **VM → Time-Travel Checkpoints** timeline) to roll back `/workspace` cleanly without git stash gymnastics.
-- **Portable `.wbox.json` Sandbox Capsules & Drag-and-Drop**: Export `/workspace`, diff baseline, snapshots, threads, and theme into one `.wbox.json` file. Drag and drop any local files (or a `.wbox.json` capsule) anywhere onto the browser window to mount or restore instantly.
-- **Live Provider Model Discovery**: Queries real models dynamically — Codex via `codex app-server` JSON-RPC (`model/list`), Claude via Anthropic `/v1/models` (host key or guest OAuth token) + CLI aliases, and OpenRouter/OpenAI/Ollama via `/models`.
-- **Auto-Detected Guest Dev Servers**: Scans `/proc/net/tcp` & `/proc/net/tcp6` inside Linux and renders clickable port chips (`:8000`, `:3000`, etc.) to preview guest HTTP servers over `AF_VSOCK`.
-- **Full Theme System & Interactive Code Blocks**: 7 built-in dark/light presets, OS `System` mode, Theme JSON import/export, sanitized Custom CSS overrides, live `xterm.js` palette sync, plus 1-click **Run** on shell blocks and **Render** on HTML/SVG blocks in chat.
+## Try it
 
----
+You need Chrome or Edge 137+, Firefox 153+, or Safari 27+, on a desktop. The VM depends on WebAssembly JSPI.
 
-## Tech Stack
+1. Open the page and wait for the terminal prompt.
+2. Click a starter prompt. The demo agent runs a scripted turn in the VM, with no key.
+3. To use a real model, open **Settings**, then **Providers**, and add a key.
+4. To use the real CLIs, click **Install** next to Claude Code or Codex in the same tab. Then pick **Claude CLI** or **Codex CLI** under the chat box.
 
-| Layer | Technology |
+The CLIs can also sign in with your subscription (`claude auth login`, `codex login`). That path needs guest networking, which needs a Wisp relay. Read [Guest networking](#guest-networking).
+
+## How your API key is handled
+
+There are two modes, and they protect different things.
+
+### Host key mode
+
+The key is stored in `localStorage` and never enters the VM. The CLIs send requests to `127.0.0.1:4100` with a placeholder key. The page replaces the placeholder with the real key and forwards the request. The bridge accepts only these routes:
+
+- Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models`
+- OpenAI-compatible: `POST /responses`, `POST /responses/compact`, `POST /chat/completions`, `GET /models`
+
+Each key goes only to its own provider's host. An Anthropic key is never sent to an OpenAI-compatible base URL, and the reverse also holds.
+
+A program in the VM cannot read the key. It can still call those routes with your key for as long as the VM runs. The CLIs run with their permission prompts turned off, so treat the VM as you would treat any agent with full access to a scratch machine.
+
+### OAuth mode
+
+The CLI stores its own token in the VM, in `/home/user/.claude` or `/home/user/.codex`. Any program in the VM can read that token, and the token is saved with the VM's disk in IndexedDB.
+
+### Either mode
+
+The page itself holds your credentials. Run a build you trust, which means your own build or a deployment whose source you have read.
+
+## How the agent CLIs get into the VM
+
+The CLIs are not part of the Linux image. When you click **Install**:
+
+1. The page fetches the vendor's package from `registry.npmjs.org`. The version is pinned in [`src/sandbox/agentInstall.ts`](src/sandbox/agentInstall.ts).
+2. The page pipes the package into `tar` in the VM over stdin. The VM needs no network for this step.
+3. The VM unpacks only the binary and checks its SHA-256 against the pinned value. A binary that does not match is deleted.
+4. The VM moves the binary to `/data/wc-agents/bin`, on the persistent disk. It is still there after a reload.
+
+Claude Code is proprietary and is used under [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance). Codex is Apache-2.0. Because the download goes from npm to your browser, a WASMCode deployment does not redistribute either one.
+
+For offline work you can pack both binaries into an image yourself with `npm run build:agents-image`. Do not host that image publicly unless the vendors' terms allow you to.
+
+## Guest networking
+
+On a deployed build the VM starts without a network. The agent CLIs, the key bridge, and the in-page agent still work, because the page makes those requests itself.
+
+`pip install`, `npm install`, `apk add`, `git clone`, and OAuth sign-in need outbound TCP from the VM. That traffic goes through a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) relay over a WebSocket. The default relay from `unkernel` accepts only a fixed list of origins, so a deployment on your own domain gets no networking from it. For that reason a deployed build starts with networking off.
+
+To give a deployment networking, run your own relay and set it in **Settings**, then **Sandbox VM**, or at build time with `VITE_WISP_URL`. A public relay is an open TCP proxy. Restrict the origins and the destinations it accepts before you publish its address.
+
+## Commands the VM can run in the page
+
+Programs in the VM can drive the workbench through these commands, which are on the `PATH` in every shell.
+
+| Command | Effect |
 | :--- | :--- |
-| **UI & Workbench** | React 19, TypeScript 5.8, Vite 6, Lucide icons, custom CSS design tokens |
-| **Terminal** | `@xterm/xterm` + `@xterm/addon-fit` attached to a real Linux PTY (`bash -l`) |
-| **Wasm Linux Runtime** | [`unkernel`](https://github.com/pithings/unkernel) (Linux 7.3.4 `aarch64`, `kwemu` JIT, `AF_VSOCK`, 9p, SMP Workers) |
-| **Root Filesystems** | Demand-paged HTTP `Range` EROFS images (`alpine.erofs`, `alpine-dev.erofs`, optional `agents.erofs`) |
-| **Storage** | Browser IndexedDB (threads, `/workspace`, diff baselines, snapshots, persistent 512 MiB ext4 overlay) |
-| **Static COOP/COEP** | `public/coi-serviceworker.js` for `SharedArrayBuffer` on GitHub Pages |
+| `wc-render [title or file]` | Shows HTML or SVG from stdin, or from a `/workspace` file, in the canvas tab. |
+| `wc-open <path>` | Opens a `/workspace` file in the editor. |
+| `wc-preview <port or url>` | Opens the preview tab on a web server that runs in the VM. |
+| `wc-clip [--paste]` | Copies stdin to your clipboard, or pastes from it. |
+| `wc-snapshot [label]` | Saves a `/workspace` snapshot that you can rewind to. |
+| `wc-toast <message>` | Shows a notification. |
+| `wc-theme <theme-id>` | Switches the theme. |
+| `wc-help` | Lists these commands. |
 
----
+## Limits
 
-## Known Limitations & Browser Requirements
+- JSPI is recent. A browser without it shows an error banner and no VM.
+- The guest is a 32-bit WebAssembly instance, so 2048 MiB of memory is the ceiling. Large Rust or C++ builds run out.
+- Python, Node, Git, and the CLIs are usable. Compilers are slow.
+- Docker, KVM, and raw ICMP do not work in the guest.
+- Opening a folder from disk and writing a reviewed diff back to it needs the File System Access API, which only Chromium browsers have. Other browsers fall back to upload and to `.patch` or `.tar.gz` download.
+- Two tabs that share one VM disk are untested. Use one tab per browser profile.
 
-1. **WebAssembly JSPI Required**: Requires a browser supporting WebAssembly JavaScript Promise Integration (**Chrome/Edge 137+**, **Firefox 153+**, or **Safari 27+**).
-2. **Memory Ceiling (`wasm32`)**: Guest RAM is capped at **2048 MiB** (default `1024 MiB`) by the 32-bit WebAssembly address space. Heavy native builds (e.g., large Rust/C++ crates) can hit OOM.
-3. **CPU Emulation Speed**: `aarch64` binaries run through `unkernel`'s `kwemu` JIT inside Wasm. Python, Node, GCC, Git, and CLI agents are surprisingly snappy, but heavy compilation or giant test suites are slower than native host execution.
-4. **No Nested Virtualization / Docker**: You cannot run Docker, KVM, or raw ICMP (`ping`) inside the browser Wasm guest.
-5. **Networking Model (Wisp Relay)**: Guest outbound TCP/TLS uses a WebSocket-to-TCP **Wisp** relay (`DEFAULT_WISP_SERVERS`). For strict privacy or offline work, toggle **Air-gapped** mode — the Browser Harness and Host `AF_VSOCK` API Bridge still work via direct host `fetch()`.
-6. **GitHub Pages Hosting Constraints**:
-   - **No custom HTTP headers**: Solved automatically via [`public/coi-serviceworker.js`](public/coi-serviceworker.js), which triggers one automatic reload on first visit to enable `crossOriginIsolated` (`SharedArrayBuffer` / multi-core SMP).
-   - **1 GB site artifact limit**: `alpine-dev.erofs` (~377 MiB) fits comfortably within GitHub Pages, while the optional `agents.erofs` (~655 MiB containing real `claude` + `codex` binaries) pushes total size over 1 GB if bundled together. On GitHub Pages without an external `VITE_AGENTS_DISK_URL`, WASMCode boots cleanly into full Alpine Dev Linux + Browser Harness; to include `agents.erofs`, host it on any CORS + `Range`-enabled object store (Cloudflare R2, S3, GCS) and set the `VITE_AGENTS_DISK_URL` repository variable.
-7. **File System Access API**: Direct local folder open & reviewed diff write-back (`showDirectoryPicker`) works in Chromium-based browsers (Chrome, Edge, Arc, Brave). Firefox and Safari automatically fall back to file upload, `.patch` download (`git apply`), and `.tar.gz` / `.wbox.json` export.
-8. **API Key Storage**: API keys are stored only in your browser's `localStorage` (never sent to any third-party backend other than the chosen model provider, and never injected into Linux guest memory).
+## Run it locally
 
----
-
-## Local Development
-
-Requires **Node.js 24+** (for WebAssembly JSPI when running `build:dev-image` / `build:agents-image`).
+You need Node.js 24 or later.
 
 ```bash
 npm install
+npm run build:dev-image   # builds public/distros/alpine-dev.erofs inside the VM, once
 npm run dev
 ```
 
-Open **`http://127.0.0.1:5173/`**.
+Open `http://127.0.0.1:5173/`. Without `alpine-dev.erofs` the VM falls back to a 4 MB Alpine image that has no Python, Node, or GCC.
 
-> `npm install` automatically copies `unkernel.wasm` from `node_modules/unkernel` into `public/unkernel.wasm`.
+`npm install` copies `unkernel.wasm` into `public/`. That file and the two large images, `alpine-dev.erofs` and `agents.erofs`, are in `.gitignore`.
 
-### Building the Pre-Baked EROFS Images
-
-Large `.erofs` images are `.gitignore`d to stay well under GitHub's 100 MB file limit. Build them locally anytime:
+## Test it
 
 ```bash
-# Builds public/distros/alpine-dev.erofs (~377 MiB: Python 3.14, pip, Node 24, GCC 15, Make, Git, rg, strace)
-npm run build:dev-image
-
-# Optional: packs arm64-musl claude + codex binaries placed in /tmp/agent-bins into public/distros/agents.erofs
-npm run build:agents-image
+npm test          # 47 unit tests: bridge, storage, migration, capsules, installer
+npm run test:vm   # boots the real VM in Node, not run in CI
 ```
 
----
+`npm run test:vm` checks rewind with binary files and symlinks, restore under injected failures, the bridge's status codes and cancellation, command timeouts, and a real `claude -p` and `codex exec` against a mock provider. It needs `public/distros/alpine-dev.erofs`.
 
-## Deploying to GitHub Pages
+Two parts of that suite are optional:
 
-This repository includes two GitHub Actions workflows:
+- The CLI test against the packed image runs only if `public/distros/agents.erofs` exists.
+- `WASMCODE_TEST_NPM_INSTALL=1 npm run test:vm` also installs both CLIs from npm into a new disk and runs them. That downloads about 355 MB.
 
-- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** — Runs `tsc -b && vite build` on every push and pull request.
-- **[`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml)** — Builds and publishes a production static site to GitHub Pages on pushes to `main` (or manual dispatch):
-  1. In your GitHub repository, go to **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**.
-  2. Push to `main`. The workflow automatically:
-     - Computes the right `VITE_BASE_PATH` (`/<repo>/` or `/` for `<user>.github.io`).
-     - Builds and caches `alpine-dev.erofs` inside Wasm Linux on the runner (or skips it if you configured an external CDN).
-     - Bundles `coi-serviceworker.js` so `SharedArrayBuffer` and multi-core SMP work on GitHub Pages.
-     - Publishes `dist/` to GitHub Pages.
-  3. *(Optional)* To serve `alpine-dev.erofs` and/or `agents.erofs` from Cloudflare R2, S3, or another CDN (with CORS + `Accept-Ranges: bytes`), set repository variables under **Settings → Secrets and variables → Actions → Variables**:
-     - `VITE_DISTRO_BASE_URL` — e.g. `https://cdn.example.com/distros`
-     - `VITE_AGENTS_DISK_URL` — e.g. `https://cdn.example.com/distros/agents.erofs`
+The storage tests include a randomized model test with a fixed seed. Set `WASMCODE_MODEL_SEED` to try another seed.
 
----
+## Deploy it
 
-## License
+The site is static files. Any host works if it serves HTTP `Range` requests.
 
-[MIT](LICENSE)
+[`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) builds the Linux image and publishes to GitHub Pages on every push to `main`. To use it, set **Settings**, then **Pages**, then **Source** to **GitHub Actions**.
+
+GitHub Pages cannot send the headers that `SharedArrayBuffer` needs. [`public/coi-serviceworker.js`](public/coi-serviceworker.js) adds them, at the cost of one automatic reload on a first visit.
+
+Every first visit reads about 73 MB of the Linux image. GitHub Pages has a soft limit of 100 GB of traffic a month, which is about 1,300 first visits. If you expect more, put the images on object storage that does not charge for egress and point the build at it.
+
+These repository variables change the build:
+
+| Variable | Purpose |
+| :--- | :--- |
+| `VITE_DISTRO_BASE_URL` | Where the `.erofs` images are served from. The host must allow CORS and `Range` requests. |
+| `VITE_WISP_URL` | Your Wisp relay, for guest networking. |
+| `VITE_AGENTS_DISK_URL` | A packed agents image. Leave it unset for a public site. |
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the type check, the unit tests, and the build on every push and pull request.
+
+## Licences
+
+- WASMCode is under the [MIT License](LICENSE).
+- `unkernel` declares `MIT AND GPL-2.0-only`. A build ships `unkernel.wasm`, which contains a Linux kernel under GPL-2.0. Its source is the [`unkernel` repository](https://github.com/pithings/unkernel) at the version pinned in [`package.json`](package.json). If you host a build, you distribute that kernel.
+- The Alpine images contain Alpine Linux and its packages, each under its own licence. [`scripts/build-dev-image.mjs`](scripts/build-dev-image.mjs) lists what goes in.
+- Claude Code and Codex are not part of this repository or of a default build. Read [How the agent CLIs get into the VM](#how-the-agent-clis-get-into-the-vm).

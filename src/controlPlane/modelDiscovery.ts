@@ -1,6 +1,11 @@
 import type { SandboxKernel } from "../sandbox/kernelManager";
 import type { AgentSettings } from "../types";
 import type { DriverKind } from "./contracts";
+import {
+  DEFAULT_PROVIDER_BASE_URLS,
+  resolveAnthropicCredential,
+  resolveNativeHarnessCredential,
+} from "./credentials";
 
 export interface DiscoveredModel {
   id: string;
@@ -47,7 +52,8 @@ export async function probeCliAuthStatus(sandbox: SandboxKernel): Promise<CliAut
     codexLoggedIn: false,
     codexMethod: "none",
   };
-  if (!sandbox.isReady() || !sandbox.getTelemetry().agentsMounted) return status;
+  const clis = sandbox.getTelemetry().agentClis;
+  if (!sandbox.isReady() || (!clis.claude && !clis.codex)) return status;
 
   try {
     const res = await sandbox.exec(
@@ -80,7 +86,7 @@ export async function probeCliAuthStatus(sandbox: SandboxKernel): Promise<CliAut
  * Query live models directly from the real Codex Rust binary via `codex app-server` JSON-RPC (`model/list`).
  */
 export async function discoverCodexCliModels(sandbox: SandboxKernel): Promise<DriverModelCatalog> {
-  if (!sandbox.isReady() || !sandbox.getTelemetry().agentsMounted) {
+  if (!sandbox.isReady() || !sandbox.getTelemetry().agentClis.codex) {
     return { models: FALLBACK_CODEX_MODELS, source: "waiting for VM" };
   }
 
@@ -200,20 +206,14 @@ export async function discoverClaudeCliModels(
   sandbox: SandboxKernel,
   settings: AgentSettings
 ): Promise<DriverModelCatalog> {
-  const hostKey =
-    settings.anthropicApiKey.trim() ||
-    (settings.provider === "anthropic" ? settings.apiKey.trim() : "");
+  const anthCred = resolveAnthropicCredential(settings);
 
   // Path 1: Host Anthropic API key -> direct browser fetch to /v1/models
-  if (hostKey) {
+  if (anthCred) {
     try {
-      const base =
-        settings.provider === "anthropic" && settings.baseUrl
-          ? settings.baseUrl.replace(/\/+$/, "")
-          : "https://api.anthropic.com";
-      const resp = await fetch(`${base}/v1/models?limit=40`, {
+      const resp = await fetch(`${anthCred.baseUrl}/v1/models?limit=40`, {
         headers: {
-          "x-api-key": hostKey,
+          "x-api-key": anthCred.apiKey,
           "anthropic-version": "2023-06-01",
           "anthropic-dangerous-direct-browser-access": "true",
         },
@@ -299,15 +299,14 @@ export async function discoverNativeHarnessModels(
   }
 
   if (settings.provider === "anthropic") {
-    const key = settings.anthropicApiKey.trim() || settings.apiKey.trim();
-    if (!key) {
+    const cred = resolveNativeHarnessCredential(settings);
+    if (!cred) {
       return { models: FALLBACK_CLAUDE_MODELS.slice(1), source: "add anthropic key for live list" };
     }
     try {
-      const base = (settings.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-      const resp = await fetch(`${base}/v1/models?limit=40`, {
+      const resp = await fetch(`${cred.baseUrl}/v1/models?limit=40`, {
         headers: {
-          "x-api-key": key,
+          "x-api-key": cred.apiKey,
           "anthropic-version": "2023-06-01",
           "anthropic-dangerous-direct-browser-access": "true",
         },
@@ -329,7 +328,11 @@ export async function discoverNativeHarnessModels(
 
   if (settings.provider === "openrouter") {
     try {
-      const base = (settings.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+      const cred = resolveNativeHarnessCredential(settings);
+      const base =
+        cred?.baseUrl ||
+        settings.baseUrl.trim().replace(/\/+$/, "") ||
+        DEFAULT_PROVIDER_BASE_URLS.openrouter;
       const resp = await fetch(`${base}/models`);
       if (resp.ok) {
         const json = (await resp.json()) as {
@@ -351,14 +354,16 @@ export async function discoverNativeHarnessModels(
 
   // OpenAI or Custom OpenAI-compatible (Ollama / LM Studio)
   try {
-    const base = (settings.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-    const key =
-      settings.provider === "openai"
-        ? settings.openaiApiKey.trim() || settings.apiKey.trim()
-        : settings.apiKey.trim();
+    const cred = resolveNativeHarnessCredential(settings);
+    if (!cred) {
+      return {
+        models: [{ id: settings.model || "default", label: settings.model || "default", isDefault: true }],
+        source: "configured model",
+      };
+    }
     const headers: Record<string, string> = {};
-    if (key) headers.authorization = `Bearer ${key}`;
-    const resp = await fetch(`${base}/models`, { headers });
+    if (cred.apiKey) headers.authorization = `Bearer ${cred.apiKey}`;
+    const resp = await fetch(`${cred.baseUrl}/models`, { headers });
     if (resp.ok) {
       const json = (await resp.json()) as { data?: Array<{ id: string; created?: number }> };
       let list = json.data ?? [];

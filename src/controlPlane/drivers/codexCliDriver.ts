@@ -1,4 +1,5 @@
 import type { ToolCallItem } from "../../types";
+import { resolveOpenAiBridgeCredential } from "../credentials";
 import { GUEST_API_PROXY_PORT } from "../vsockApiBridge";
 import type { DriverTurnParams, DriverTurnResult, ProviderDriver } from "./types";
 
@@ -18,17 +19,13 @@ export class CodexCliDriver implements ProviderDriver {
     const { thread, userInput, sandbox, settings, signal, onMessageUpsert, onExternalSessionId } = params;
 
     const telemetry = sandbox.getTelemetry();
-    if (!telemetry.agentsMounted) {
+    if (!telemetry.agentClis.codex) {
       throw new Error(
-        "Real Codex CLI binary is not mounted (/opt/agents/bin/codex). Enable 'Mount Real Agent CLIs' in Settings and reboot."
+        "Codex CLI is not installed in this VM. Open Settings → Providers → Agent CLIs and install it (a one-time 179 MB download from npm)."
       );
     }
 
-    const hasHostKey = Boolean(
-      settings.openaiApiKey.trim() ||
-        ((settings.provider === "openai" || settings.provider === "openrouter" || settings.provider === "custom") &&
-          (settings.apiKey.trim() || settings.provider === "custom"))
-    );
+    const hasHostKey = resolveOpenAiBridgeCredential(settings) !== null;
     if (!hasHostKey && !telemetry.networkEnabled) {
       throw new Error(
         "Codex CLI needs either an OpenAI API key in Settings (for air-gapped AF_VSOCK proxy) OR Wisp Networking enabled (to use `codex login` OAuth subscription)."

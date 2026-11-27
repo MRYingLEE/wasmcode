@@ -132,8 +132,14 @@ export function TerminalView({
         ptyRef.current = pty;
 
         term.reset();
+        const clis = sandbox.getTelemetry().agentClis;
+        const ready = [clis.claude ? "claude" : null, clis.codex ? "codex" : null].filter(Boolean);
+        const cliNote =
+          ready.length > 0
+            ? `${ready.join(" & ")} ready`
+            : "install claude / codex in Settings → Providers";
         term.writeln(
-          "\x1b[90m● Alpine Linux 3.24 (aarch64 · wasm) · /workspace · claude & codex ready\x1b[0m\r\n"
+          `\x1b[90m● Alpine Linux 3.24 (aarch64 · wasm) · /workspace · ${cliNote}\x1b[0m\r\n`
         );
 
         const reader = pty.output.getReader();

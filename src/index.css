@@ -1491,8 +1491,11 @@ textarea {
 .modal-split {
   display: grid;
   grid-template-columns: 164px 1fr;
+  /* One row capped at the container height, so long tabs scroll instead of running under the footer. */
+  grid-template-rows: minmax(0, 1fr);
   min-height: 360px;
   max-height: 70vh;
+  overflow: hidden;
 }
 
 .modal-nav {
@@ -1529,6 +1532,7 @@ textarea {
 
 .modal-content {
   padding: 16px 18px;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

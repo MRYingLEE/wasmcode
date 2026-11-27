@@ -10,6 +10,8 @@
     "dev": "vite",
     "prebuild": "node scripts/sync-runtime-assets.mjs",
     "build": "tsc -b && vite build",
+    "test": "vitest run",
+    "test:vm": "node scripts/test-vm.mjs",
     "preview": "vite preview",
     "build:dev-image": "node scripts/build-dev-image.mjs",
     "build:agents-image": "node scripts/build-agents-image.mjs"
@@ -20,13 +22,16 @@
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "unkernel": "latest"
+    "unkernel": "0.2.0-261126-fd204d3"
   },
   "devDependencies": {
+    "@types/node": "^24.19.4",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "fake-indexeddb": "^6.2.8",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

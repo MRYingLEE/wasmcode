@@ -1,3 +1,4 @@
+import type { AgentCliAvailability } from "./sandbox/agentInstall";
 export type ProviderKind = "demo" | "anthropic" | "openai" | "openrouter" | "custom";
 
 export type PermissionMode = "auto" | "ask";
@@ -15,6 +16,8 @@ export interface AgentSettings {
   baseUrl: string;
   permissionMode: PermissionMode;
   enableNetwork: boolean;
+  /** Optional custom Wisp WebSocket relay URL (falls back to VITE_WISP_URL then unkernel default) */
+  wispUrl: string;
   memoryMiB: number;
   cpus: CpuPreference;
   distro: DistroProfile;
@@ -121,14 +124,48 @@ export interface KernelTelemetry {
   networkEnabled: boolean;
   distro: DistroProfile;
   persistentDisk: boolean;
+  /** The optional agents.erofs image is attached and mounted at /opt/agents. */
   agentsMounted: boolean;
+  /** Which vendor CLIs are usable right now, from the image or an npm install. */
+  agentClis: AgentCliAvailability;
   apiBridgeReady: boolean;
   error?: string;
 }
+
+export interface WorkspaceBinaryEntry {
+  kind?: "file";
+  bytes: Uint8Array;
+  mode: number;
+}
+
+export interface WorkspaceSymlinkEntry {
+  kind: "symlink";
+  target: string;
+}
+
+export interface WorkspaceDirEntry {
+  kind: "dir";
+  mode: number;
+}
+
+export type WorkspaceEntry =
+  | WorkspaceBinaryEntry
+  | WorkspaceSymlinkEntry
+  | WorkspaceDirEntry;
+
+export type WorkspaceSnapshotEntry = string | WorkspaceEntry;
+
+export type WorkspaceManifestEntry =
+  | { kind: "file"; hash: string; size: number; mode: number }
+  | { kind: "symlink"; target: string }
+  | { kind: "dir"; mode: number };
 
 export interface WorkspaceSnapshot {
   id: string;
   label: string;
   createdAt: number;
-  files: Record<string, string>;
+  /** Content-addressed manifest (deduplicated across snapshots & IndexedDB blobs) */
+  manifest?: Record<string, WorkspaceManifestEntry>;
+  /** Legacy inline entries kept for backward compatibility */
+  files?: Record<string, WorkspaceSnapshotEntry>;
 }

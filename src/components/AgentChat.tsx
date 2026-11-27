@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import type { ApprovalDecision } from "../agent/agentLoop";
 import { BUILT_IN_DRIVERS, type DriverKind, type ThreadRecord } from "../controlPlane/contracts";
+import { resolveAnthropicCredential, resolveOpenAiBridgeCredential } from "../controlPlane/credentials";
 import type { CliAuthStatus, DriverModelCatalog } from "../controlPlane/modelDiscovery";
 import type {
   AgentSettings,
@@ -382,14 +383,8 @@ export function AgentChat({
   const totalAdd = changes.reduce((s, c) => s + c.additions, 0);
   const totalDel = changes.reduce((s, c) => s + c.deletions, 0);
 
-  const hasAnthropicKey = Boolean(
-    settings.anthropicApiKey.trim() || (settings.provider === "anthropic" && settings.apiKey.trim())
-  );
-  const hasOpenAIKey = Boolean(
-    settings.openaiApiKey.trim() ||
-      ((settings.provider === "openai" || settings.provider === "openrouter" || settings.provider === "custom") &&
-        (settings.apiKey.trim() || settings.provider === "custom"))
-  );
+  const hasAnthropicKey = resolveAnthropicCredential(settings) !== null;
+  const hasOpenAIKey = resolveOpenAiBridgeCredential(settings) !== null;
 
   const missingCliKey =
     (thread.driver === "claude-cli" && !hasAnthropicKey && !authStatus.claudeLoggedIn) ||
@@ -622,7 +617,8 @@ export function AgentChat({
               <h1 className="empty-heading">What are we building in WASMCode?</h1>
               <p className="empty-sub">
                 Running a real <strong>Linux 7.3 aarch64 kernel in WebAssembly</strong> with Python 3.14,
-                Node 24, GCC 15, Git, Ripgrep, official Claude &amp; Codex CLIs, guest{" "}
+                Node 24, GCC 15, Git and Ripgrep, the vendors&apos; own Claude Code &amp; Codex CLIs (installed
+                on demand from npm), guest{" "}
                 <code>wc-render</code> live canvas, RAM freeze/resume, and per-turn time-travel rewind.
                 <br />
                 <span style={{ fontSize: 11.5, color: "var(--text-dim)" }}>

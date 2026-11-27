@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  typecheck-and-build:
+  test-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,6 +20,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run unit tests
+        run: npm test
 
       - name: Typecheck & build production bundle
         run: npm run build

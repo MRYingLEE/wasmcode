@@ -18,7 +18,7 @@ import {
   type Pty,
   type Subprocess,
 } from "unkernel/web";
-import { computeWorkspaceChanges } from "../agent/gitPatch";
+import { resolveAnthropicCredential, resolveOpenAiBridgeCredential } from "../controlPlane/credentials";
 import { HostVsockApiBridge, type ProxyLogEntry } from "../controlPlane/vsockApiBridge";
 import type {
   AgentSettings,
@@ -30,23 +30,55 @@ import type {
   HostCommandLog,
   KernelTelemetry,
   PersistenceStatus,
+  WorkspaceBinaryEntry,
+  WorkspaceEntry,
   WorkspaceFileChange,
+  WorkspaceManifestEntry,
   WorkspaceSnapshot,
+  WorkspaceSnapshotEntry,
 } from "../types";
-import {
-  clearPersistedWorkspace,
-  loadPersistedWorkspace,
-  savePersistedWorkspace,
-  type PersistedFileEntry,
-} from "./persistence";
+import type { PersistenceWriteStats, SnapshotWriteStats } from "./persistence";
 import { STARTER_FILES } from "./starterFiles";
+import {
+  buildAtomicRestoreScript,
+  buildRestoreRecoveryScript,
+  buildUstarArchive,
+  isInternalWorkspaceEntry,
+} from "./workspaceArchive";
+import { execWithDeadline } from "./vmExec";
+import {
+  AGENT_CLI_PACKAGES,
+  AgentInstallError,
+  NO_AGENT_CLIS,
+  agentInstallErrorFromStderr,
+  buildAgentDetectScript,
+  buildAgentInstallScript,
+  buildAgentRemoveScript,
+  countingStream,
+  parseAgentAvailability,
+  type AgentCliAvailability,
+  type AgentCliId,
+  type AgentInstallProgress,
+} from "./agentInstall";
+import {
+  MAX_IN_MEMORY_SNAPSHOTS,
+  MAX_PERSISTED_SNAPSHOTS,
+  WorkspaceStorage,
+  type FsChangeListener,
+  type HydrateResult,
+  type PersistenceListener,
+  type RestoreExecutor,
+  type SnapshotsListener,
+} from "./workspaceStorage";
 
+export { MAX_IN_MEMORY_SNAPSHOTS, MAX_PERSISTED_SNAPSHOTS };
 export const LINUX_DATA_DISK_NAME = "claude-code-linux";
 
 export interface BootOptions {
   memoryMiB: number;
   cpus: CpuPreference;
   enableNetwork: boolean;
+  wispUrl?: string;
   distro: DistroProfile;
   persistLinuxDisk: boolean;
   enableRealClis: boolean;
@@ -60,9 +92,7 @@ function resolveCpuCount(pref: CpuPreference): number {
 }
 
 type TelemetryListener = (t: KernelTelemetry) => void;
-type FsChangeListener = () => void;
 type LogListener = (line: string) => void;
-type PersistenceListener = (s: PersistenceStatus, savedAt: number | null) => void;
 type HostCommandLogListener = (logs: HostCommandLog[]) => void;
 
 export interface HostBridgeCallbacks {
@@ -114,11 +144,11 @@ function getDistroUrl(profile: DistroProfile): string {
   return resolvePublicUrl(`distros/${filename}`);
 }
 
-function getAgentsDiskUrl(): string {
+/** The optional agents image, or null when this build neither bundles one nor points at one. */
+function getAgentsDiskUrl(): string | null {
   const customAgents = (import.meta.env.VITE_AGENTS_DISK_URL as string | undefined)?.trim();
   if (customAgents) return customAgents;
-  const customBase = (import.meta.env.VITE_DISTRO_BASE_URL as string | undefined)?.trim();
-  if (customBase) return `${customBase.replace(/\/+$/, "")}/agents.erofs`;
+  if (!__WC_BUNDLED_AGENTS_IMAGE__) return null;
   return resolvePublicUrl("distros/agents.erofs");
 }
 
@@ -126,15 +156,70 @@ function getKernelWasmUrl(): string {
   return resolvePublicUrl("unkernel.wasm");
 }
 
+export function resolveWispServers(customUrl?: string): string[] {
+  const fromSetting = customUrl?.trim();
+  const raw =
+    fromSetting ||
+    (import.meta.env?.VITE_WISP_URL as string | undefined)?.trim() ||
+    "";
+  if (raw) {
+    const parsed = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parsed.length > 0) return parsed;
+  }
+  return [...DEFAULT_WISP_SERVERS];
+}
+
+function buildRuntimeSpecs(
+  opts: BootOptions,
+  agentsAvailable: boolean
+): { netSpec?: NetSpec; disks: DiskSpec[] } {
+  const netSpec: NetSpec | undefined = opts.enableNetwork
+    ? {
+        kind: "net",
+        backend: {
+          kind: "wisp",
+          servers: resolveWispServers(opts.wispUrl),
+        },
+      }
+    : undefined;
+
+  const disks: DiskSpec[] = [];
+  if (opts.persistLinuxDisk) {
+    disks.push({
+      kind: "data",
+      template: "bundled",
+      mode: "persistent",
+      name: LINUX_DATA_DISK_NAME,
+      size: 512 * 1024 * 1024,
+      optional: true,
+    });
+  }
+  const agentsUrl = getAgentsDiskUrl();
+  if (agentsAvailable && agentsUrl) {
+    disks.push({
+      kind: "http",
+      url: agentsUrl,
+      readOnly: true,
+      prefetch: false,
+      optional: true,
+    });
+  }
+
+  return { netSpec, disks };
+}
+
 async function probeAssetAvailable(url: string): Promise<boolean> {
   try {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
+    const timer = globalThis.setTimeout(() => controller.abort(), 3500);
     try {
       const resp = await fetch(url, { method: "HEAD", signal: controller.signal });
       return resp.ok;
     } finally {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
     }
   } catch {
     return false;
@@ -142,14 +227,18 @@ async function probeAssetAvailable(url: string): Promise<boolean> {
 }
 
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
-const textEncoder = new TextEncoder();
+
+function describeAgentClis(a: AgentCliAvailability): string {
+  const parts: string[] = [];
+  if (a.claude) parts.push(`claude ${a.claude}`);
+  if (a.codex) parts.push(`codex ${a.codex}`);
+  return parts.length > 0 ? `${parts.join(", ")} (${a.source})` : "none";
+}
 
 export class SandboxKernel {
   private vm: KernelHandle | null = null;
   private memFs: MemoryFs;
-  private baseline: Record<string, string> = {};
-  private repoName: string | null = null;
-  private hydrated = false;
+  private storage: WorkspaceStorage;
 
   private settingsGetter: () => AgentSettings = () => ({
     provider: "demo",
@@ -160,6 +249,7 @@ export class SandboxKernel {
     baseUrl: "",
     permissionMode: "auto",
     enableNetwork: true,
+    wispUrl: "",
     memoryMiB: 1024,
     cpus: "auto",
     distro: "alpine-dev",
@@ -170,23 +260,23 @@ export class SandboxKernel {
 
   private telemetry: KernelTelemetry;
   private telemetryListeners = new Set<TelemetryListener>();
-  private fsListeners = new Set<FsChangeListener>();
   private logListeners = new Set<LogListener>();
-  private persistenceListeners = new Set<PersistenceListener>();
   private hostCmdListeners = new Set<HostCommandLogListener>();
 
   private hostCallbacks: HostBridgeCallbacks = {};
   private hostCommandLogs: HostCommandLog[] = [];
-  private frozenSnapshot: { snapshot: KernelSnapshot; opts: BootOptions; info: FrozenVmInfo } | null = null;
-
-  private persistenceStatus: PersistenceStatus = "idle";
-  private lastSavedAt: number | null = null;
-  private persistTimer: number | null = null;
+  private frozenSnapshot: {
+    snapshot: KernelSnapshot;
+    opts: BootOptions;
+    info: FrozenVmInfo;
+    agentsMounted: boolean;
+    agentClis: AgentCliAvailability;
+  } | null = null;
+  private agentInstallBusy: AgentCliId | null = null;
 
   private logs: string[] = [];
-  private statsTimer: number | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
   private bootPromise: Promise<void> | null = null;
-  private unsubFs: (() => void) | null = null;
   private currentOptions: BootOptions = {
     memoryMiB: 1024,
     cpus: "auto",
@@ -198,6 +288,10 @@ export class SandboxKernel {
 
   constructor() {
     this.memFs = new MemoryFs();
+    this.storage = new WorkspaceStorage({
+      memFs: this.memFs,
+      onLog: (line) => this.pushLog(line),
+    });
     this.apiBridge = new HostVsockApiBridge(() => this.settingsGetter());
     this.seedStarterFiles();
     this.telemetry = {
@@ -213,8 +307,13 @@ export class SandboxKernel {
       distro: "alpine-dev",
       persistentDisk: true,
       agentsMounted: false,
+      agentClis: NO_AGENT_CLIS,
       apiBridgeReady: false,
     };
+  }
+
+  public getStorage(): WorkspaceStorage {
+    return this.storage;
   }
 
   public bindSettingsGetter(getter: () => AgentSettings): void {
@@ -392,6 +491,8 @@ export class SandboxKernel {
     }
     const vm = this.vm;
     const opts = { ...this.currentOptions };
+    const agentsMounted = this.telemetry.agentsMounted;
+    const agentClis = this.telemetry.agentClis;
     this.apiBridge.stop();
     if (this.statsTimer !== null) {
       clearInterval(this.statsTimer);
@@ -408,7 +509,7 @@ export class SandboxKernel {
       cpus: snap.cpus ?? this.telemetry.cpus,
       label,
     };
-    this.frozenSnapshot = { snapshot: snap, opts, info };
+    this.frozenSnapshot = { snapshot: snap, opts, info, agentsMounted, agentClis };
 
     this.pushLog(
       `[wasm-freeze] Frozen live Linux RAM (${(snap.memory.byteLength / (1024 * 1024)).toFixed(1)} MiB, ${info.cpus} CPU) — ready for instant resume`
@@ -428,7 +529,7 @@ export class SandboxKernel {
     if (!this.frozenSnapshot) {
       throw new Error("No frozen Linux RAM snapshot available.");
     }
-    const { snapshot, opts } = this.frozenSnapshot;
+    const { snapshot, opts, agentsMounted, agentClis } = this.frozenSnapshot;
     const startedAt = performance.now();
     await this.shutdown();
 
@@ -438,37 +539,7 @@ export class SandboxKernel {
       error: undefined,
     });
 
-    const netSpec: NetSpec | undefined = opts.enableNetwork
-      ? {
-          kind: "net",
-          backend: {
-            kind: "wisp",
-            servers: [...DEFAULT_WISP_SERVERS],
-          },
-        }
-      : undefined;
-
-    const disks: DiskSpec[] = [];
-    if (opts.persistLinuxDisk) {
-      disks.push({
-        kind: "data",
-        template: "bundled",
-        mode: "persistent",
-        name: LINUX_DATA_DISK_NAME,
-        size: 512 * 1024 * 1024,
-        optional: true,
-      });
-    }
-    const agentsUrl = getAgentsDiskUrl();
-    if (opts.enableRealClis && (await probeAssetAvailable(agentsUrl))) {
-      disks.push({
-        kind: "http",
-        url: agentsUrl,
-        readOnly: true,
-        prefetch: false,
-        optional: true,
-      });
-    }
+    const { netSpec, disks } = buildRuntimeSpecs(opts, agentsMounted);
 
     const router = new ConsoleRouter({
       onKernelLine: (line) => this.pushLog(line),
@@ -518,13 +589,14 @@ export class SandboxKernel {
       networkEnabled: opts.enableNetwork,
       distro: opts.distro,
       persistentDisk: opts.persistLinuxDisk,
-      agentsMounted: opts.enableRealClis,
+      agentsMounted,
+      agentClis,
       apiBridgeReady,
     });
 
     this.pushLog(`[wasm-freeze] Resumed frozen Linux kernel in ${resumeMs}ms (zero cold boot!)`);
 
-    this.statsTimer = window.setInterval(() => {
+    this.statsTimer = globalThis.setInterval(() => {
       if (!this.vm) return;
       const s = this.vm.stats();
       this.emitTelemetry({
@@ -553,10 +625,11 @@ export class SandboxKernel {
   public async scanListeningPorts(): Promise<number[]> {
     if (!this.vm || this.telemetry.status !== "ready") return [];
     try {
-      const res = await this.vm.exec(
+      const res = await execWithDeadline(
+        this.vm,
         "/bin/sh",
         ["-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"],
-        { timeout: 5000, encoding: "utf8" }
+        { timeoutMs: 5000, encoding: "utf8" }
       );
       const ports = new Set<number>();
       for (const line of res.stdout.split("\n")) {
@@ -581,21 +654,18 @@ export class SandboxKernel {
   public async syncAuthModeToGuest(): Promise<void> {
     if (!this.vm || this.telemetry.status !== "ready") return;
     const s = this.settingsGetter();
-    const hasAnthropicKey = Boolean(
-      s.anthropicApiKey.trim() || (s.provider === "anthropic" && s.apiKey.trim())
-    );
-    const hasOpenAiKey = Boolean(
-      s.openaiApiKey.trim() ||
-        ((s.provider === "openai" || s.provider === "openrouter" || s.provider === "custom") &&
-          (s.apiKey.trim() || s.provider === "custom"))
-    );
+    const hasAnthropicKey = resolveAnthropicCredential(s) !== null;
+    const hasOpenAiKey = resolveOpenAiBridgeCredential(s) !== null;
     const envFile = [
-      `T3_USE_ANTHROPIC_BRIDGE=${hasAnthropicKey ? "1" : "0"}`,
-      `T3_USE_OPENAI_BRIDGE=${hasOpenAiKey ? "1" : "0"}`,
+      `WC_USE_ANTHROPIC_BRIDGE=${hasAnthropicKey ? "1" : "0"}`,
+      `WC_USE_OPENAI_BRIDGE=${hasOpenAiKey ? "1" : "0"}`,
     ].join("\n");
-    await this.vm
-      .exec("/bin/sh", ["-c", "cat > /tmp/t3-auth-mode.env"], { input: envFile + "\n", timeout: 5000 })
-      .catch(() => {});
+    await execWithDeadline(
+      this.vm,
+      "/bin/sh",
+      ["-c", "cat > /tmp/wc-auth-mode.env"],
+      { input: envFile + "\n", timeoutMs: 5000 }
+    ).catch(() => {});
   }
 
   public getProxyLogs(): ProxyLogEntry[] {
@@ -607,50 +677,33 @@ export class SandboxKernel {
   }
 
   private seedStarterFiles() {
-    this.clearMemFsOnly();
-    for (const [relPath, content] of Object.entries(STARTER_FILES)) {
-      const normalized = "/" + relPath.replace(/^\/+/, "");
-      const mode = normalized.endsWith(".sh") ? 0o755 : 0o644;
-      this.memFs.writeFile(normalized, content, { mode });
-    }
-    this.baseline = { ...STARTER_FILES };
-    this.repoName = null;
+    this.storage.seedFiles(STARTER_FILES, null);
   }
 
-  private clearMemFsOnly() {
-    for (const entry of this.memFs.readdir("/")) {
-      this.memFs.rm("/" + entry.name, { recursive: true, force: true });
-    }
+  public hydrateFromPersistence(opts?: {
+    createInitialSnapshotLabel?: string;
+  }): Promise<HydrateResult> {
+    return this.storage.hydrate(opts);
   }
 
-  public async hydrateFromPersistence(): Promise<{ restored: boolean; repoName: string | null }> {
-    if (this.hydrated) {
-      return { restored: false, repoName: this.repoName };
-    }
-    this.hydrated = true;
+  public isPersistenceLocked(): boolean {
+    return this.storage.isPersistenceLocked();
+  }
 
-    const record = await loadPersistedWorkspace();
-    if (!record || Object.keys(record.files).length === 0) {
-      this.schedulePersist();
-      return { restored: false, repoName: null };
-    }
+  public getSnapshots(): WorkspaceSnapshot[] {
+    return this.storage.getSnapshots();
+  }
 
-    this.clearMemFsOnly();
-    for (const [relPath, entry] of Object.entries(record.files)) {
-      const normalized = "/" + relPath.replace(/^\/+/, "");
-      const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
-      this.memFs.writeFile(normalized, bytes, { mode: entry.mode || 0o644 });
-    }
-    this.baseline = { ...record.baseline };
-    this.repoName = record.repoName ?? null;
-    this.lastSavedAt = record.savedAt;
-    this.emitPersistence("saved", record.savedAt);
-    this.emitFsChange(false);
-    return { restored: true, repoName: this.repoName };
+  public onSnapshots(fn: SnapshotsListener): () => void {
+    return this.storage.onSnapshots(fn);
+  }
+
+  public getLastSnapshotWriteStats(): SnapshotWriteStats | null {
+    return this.storage.getLastSnapshotWriteStats();
   }
 
   public getRepoName(): string | null {
-    return this.repoName;
+    return this.storage.getRepoName();
   }
 
   public getTelemetry(): KernelTelemetry {
@@ -662,7 +715,7 @@ export class SandboxKernel {
   }
 
   public getPersistenceInfo(): { status: PersistenceStatus; savedAt: number | null } {
-    return { status: this.persistenceStatus, savedAt: this.lastSavedAt };
+    return this.storage.getPersistenceInfo();
   }
 
   public onTelemetry(fn: TelemetryListener): () => void {
@@ -672,8 +725,7 @@ export class SandboxKernel {
   }
 
   public onFsChange(fn: FsChangeListener): () => void {
-    this.fsListeners.add(fn);
-    return () => this.fsListeners.delete(fn);
+    return this.storage.onFsChange(fn);
   }
 
   public onLog(fn: LogListener): () => void {
@@ -682,9 +734,7 @@ export class SandboxKernel {
   }
 
   public onPersistence(fn: PersistenceListener): () => void {
-    this.persistenceListeners.add(fn);
-    fn(this.persistenceStatus, this.lastSavedAt);
-    return () => this.persistenceListeners.delete(fn);
+    return this.storage.onPersistence(fn);
   }
 
   private emitTelemetry(patch: Partial<KernelTelemetry>) {
@@ -692,72 +742,27 @@ export class SandboxKernel {
     for (const fn of this.telemetryListeners) fn(this.telemetry);
   }
 
-  private emitPersistence(status: PersistenceStatus, savedAt: number | null) {
-    this.persistenceStatus = status;
-    this.lastSavedAt = savedAt;
-    for (const fn of this.persistenceListeners) fn(status, savedAt);
+  public collectGarbage(): Promise<{
+    idbDeleted: number;
+    ramDeleted: number;
+    idbRemaining: number;
+    ramRemaining: number;
+  }> {
+    return this.storage.collectGarbage();
   }
 
-  private emitFsChange(persist = true) {
-    for (const fn of this.fsListeners) fn();
-    if (persist) {
-      this.schedulePersist();
-    }
+  public flushWorkspaceToIdb(): Promise<PersistenceWriteStats | null> {
+    return this.storage.flushToIdb();
   }
 
-  private schedulePersist() {
-    if (this.persistTimer !== null) {
-      window.clearTimeout(this.persistTimer);
-    }
-    this.emitPersistence("saving", this.lastSavedAt);
-    this.persistTimer = window.setTimeout(() => {
-      this.persistTimer = null;
-      void this.flushWorkspaceToIdb();
-    }, 280);
+  public captureWorkspaceManifest(opts?: {
+    includeGit?: boolean;
+  }): Promise<Record<string, WorkspaceManifestEntry>> {
+    return this.storage.captureWorkspaceManifest(opts);
   }
 
-  public async flushWorkspaceToIdb(): Promise<void> {
-    try {
-      const files = this.serializeAllWorkspaceFiles();
-      const savedAt = Date.now();
-      await savePersistedWorkspace({
-        files,
-        baseline: this.baseline,
-        repoName: this.repoName,
-        savedAt,
-      });
-      this.emitPersistence("saved", savedAt);
-    } catch (err) {
-      this.pushLog(
-        `[storage] Failed to persist /workspace: ${err instanceof Error ? err.message : String(err)}`
-      );
-      this.emitPersistence("error", this.lastSavedAt);
-    }
-  }
-
-  private serializeAllWorkspaceFiles(): Record<string, PersistedFileEntry> {
-    const out: Record<string, PersistedFileEntry> = {};
-    const walk = (memDir: string) => {
-      for (const entry of this.memFs.readdir(memDir)) {
-        const childMem = memDir === "/" ? `/${entry.name}` : `${memDir}/${entry.name}`;
-        if (entry.type === "dir") {
-          walk(childMem);
-        } else if (entry.type === "file") {
-          try {
-            const bytes = this.memFs.readFile(childMem);
-            const st = this.memFs.stat(childMem);
-            out[childMem.slice(1)] = {
-              bytes,
-              mode: st?.mode ?? 0o644,
-            };
-          } catch {
-            // skip unreadable entry
-          }
-        }
-      }
-    };
-    walk("/");
-    return out;
+  public getBlobStoreStats(): { blobCount: number; totalBytes: number } {
+    return this.storage.getBlobStoreStats();
   }
 
   private pushLog(line: string) {
@@ -796,6 +801,7 @@ export class SandboxKernel {
       distro: opts.distro,
       persistentDisk: opts.persistLinuxDisk,
       agentsMounted: false,
+      agentClis: NO_AGENT_CLIS,
       apiBridgeReady: false,
     });
 
@@ -806,14 +812,6 @@ export class SandboxKernel {
       this.emitTelemetry({ status: "error", stage: "Unsupported browser", error: msg });
       throw new Error(msg);
     }
-
-    if (this.unsubFs) {
-      this.unsubFs();
-      this.unsubFs = null;
-    }
-    this.unsubFs = this.memFs.onChange(() => {
-      this.emitFsChange(true);
-    });
 
     const router = new ConsoleRouter({
       onKernelLine: (line) => this.pushLog(line),
@@ -852,16 +850,6 @@ export class SandboxKernel {
     };
 
     try {
-      const netSpec: NetSpec | undefined = opts.enableNetwork
-        ? {
-            kind: "net",
-            backend: {
-              kind: "wisp",
-              servers: [...DEFAULT_WISP_SERVERS],
-            },
-          }
-        : undefined;
-
       // Probe optional large images so lightweight static deployments (e.g. GitHub Pages) degrade gracefully
       let effectiveDistro: DistroProfile = opts.distro;
       let distroUrl = getDistroUrl(effectiveDistro);
@@ -872,33 +860,13 @@ export class SandboxKernel {
       }
 
       const agentsUrl = getAgentsDiskUrl();
-      const agentsAvailable = opts.enableRealClis && (await probeAssetAvailable(agentsUrl));
-      if (opts.enableRealClis && !agentsAvailable) {
-        this.pushLog(
-          "[agents] agents.erofs not hosted on this static origin (set VITE_AGENTS_DISK_URL or run npm run build:agents-image locally)"
-        );
+      const agentsAvailable =
+        opts.enableRealClis && agentsUrl !== null && (await probeAssetAvailable(agentsUrl));
+      if (opts.enableRealClis && agentsUrl !== null && !agentsAvailable) {
+        this.pushLog(`[agents] No agents image at ${agentsUrl}; CLIs can be installed from npm instead`);
       }
 
-      const disks: DiskSpec[] = [];
-      if (opts.persistLinuxDisk) {
-        disks.push({
-          kind: "data",
-          template: "bundled",
-          mode: "persistent",
-          name: LINUX_DATA_DISK_NAME,
-          size: 512 * 1024 * 1024,
-          optional: true,
-        });
-      }
-      if (agentsAvailable) {
-        disks.push({
-          kind: "http",
-          url: agentsUrl,
-          readOnly: true,
-          prefetch: false,
-          optional: true,
-        });
-      }
+      const { netSpec, disks } = buildRuntimeSpecs(opts, agentsAvailable);
 
       const cpuBlocker = webCpuBlocker({ worker: true });
       const requestedCpus = resolveCpuCount(opts.cpus);
@@ -934,11 +902,13 @@ export class SandboxKernel {
       // Mount the read-only HTTP Range-streamed agents.erofs disk (label: kwagents) at /opt/agents
       let agentsMounted = false;
       if (agentsAvailable) {
-        const mountAgents = await vm.exec(
+        const mountAgents = await execWithDeadline(
+          vm,
           "/bin/sh",
           [
             "-c",
             `
+            [ -L /opt/agents ] && rm -f /opt/agents
             mkdir -p /opt/agents
             for b in /sys/class/block/wd*; do
               [ -e "$b" ] || continue
@@ -951,113 +921,18 @@ export class SandboxKernel {
             done
           `,
           ],
-          { user: "root", timeout: 20000 }
+          { user: "root", timeoutMs: 20000 }
         );
         agentsMounted = mountAgents.stdout.includes("MOUNTED:");
         if (agentsMounted) {
-          // Install smart interactive wrappers supporting BOTH:
-          //   1) Host-isolated API Key mode (via AF_VSOCK bridge on 127.0.0.1:4100)
-          //   2) Direct OAuth Subscription mode (`claude auth login` / `codex login` over Wisp TLS)
-          const s = this.settingsGetter();
-          const hasAnthropicKey = Boolean(
-            s.anthropicApiKey.trim() || (s.provider === "anthropic" && s.apiKey.trim())
-          );
-          const hasOpenAiKey = Boolean(
-            s.openaiApiKey.trim() ||
-              ((s.provider === "openai" || s.provider === "openrouter" || s.provider === "custom") &&
-                (s.apiKey.trim() || s.provider === "custom"))
-          );
-
-          const setupScript = `
-cat > /tmp/t3-auth-mode.env <<'EOF'
-T3_USE_ANTHROPIC_BRIDGE=${hasAnthropicKey ? "1" : "0"}
-T3_USE_OPENAI_BRIDGE=${hasOpenAiKey ? "1" : "0"}
-EOF
-chmod 644 /tmp/t3-auth-mode.env
-
-cat > /usr/local/bin/codex <<'EOF'
-#!/bin/sh
-export HOME="/home/user"
-export CODEX_HOME="/home/user/.codex"
-[ -f /tmp/t3-auth-mode.env ] && . /tmp/t3-auth-mode.env
-case "\${1:-}" in
-  login|logout|exec|app-server|mcp|features|completion|cloud|apply|sandbox|--version|-V|--help|-h)
-    if [ "\${1:-}" = "login" ] || [ "\${1:-}" = "logout" ]; then
-      unset OPENAI_API_KEY OPENAI_BASE_URL
-      exec /opt/agents/bin/codex "$@"
-    fi
-    if [ "\${T3_USE_OPENAI_BRIDGE:-0}" = "1" ]; then
-      export OPENAI_API_KEY="\${OPENAI_API_KEY:-sk-host-proxy-isolated}"
-      exec /opt/agents/bin/codex -c 'model_provider="host_vsock"' "$@"
-    fi
-    exec /opt/agents/bin/codex "$@"
-    ;;
-  *)
-    if [ "\${T3_USE_OPENAI_BRIDGE:-0}" = "1" ]; then
-      export OPENAI_API_KEY="\${OPENAI_API_KEY:-sk-host-proxy-isolated}"
-      exec /opt/agents/bin/codex --no-daemon -c 'model_provider="host_vsock"' --disable responses_websockets --disable responses_websockets_v2 --dangerously-bypass-approvals-and-sandbox "$@"
-    fi
-    exec /opt/agents/bin/codex --no-daemon --disable responses_websockets --disable responses_websockets_v2 --dangerously-bypass-approvals-and-sandbox "$@"
-    ;;
-esac
-EOF
-chmod 755 /usr/local/bin/codex
-
-cat > /usr/local/bin/claude <<'EOF'
-#!/bin/sh
-export HOME="/home/user"
-export DISABLE_AUTOUPDATER=1
-export DISABLE_TELEMETRY=1
-export DISABLE_ERROR_REPORTING=1
-[ -f /tmp/t3-auth-mode.env ] && . /tmp/t3-auth-mode.env
-if [ "\${1:-}" = "auth" ] || [ "\${1:-}" = "setup-token" ] || [ "\${T3_USE_ANTHROPIC_BRIDGE:-0}" != "1" ]; then
-  unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY
-  exec /opt/agents/bin/claude "$@"
-else
-  export ANTHROPIC_BASE_URL="\${ANTHROPIC_BASE_URL:-http://127.0.0.1:4100/anthropic}"
-  export ANTHROPIC_API_KEY="\${ANTHROPIC_API_KEY:-sk-ant-host-proxy-isolated}"
-  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-  exec /opt/agents/bin/claude "$@"
-fi
-EOF
-chmod 755 /usr/local/bin/claude
-
-mkdir -p /home/user/.codex /etc/profile.d
-cat > /home/user/.codex/config.toml <<'EOF'
-[model_providers.host_vsock]
-name = "Host VSOCK OpenAI Bridge"
-base_url = "http://127.0.0.1:4100/openai/v1"
-env_key = "OPENAI_API_KEY"
-wire_api = "responses"
-supports_websockets = false
-
-[projects."/workspace"]
-trust_level = "trusted"
-EOF
-
-if [ ! -f /home/user/.claude.json ]; then
-cat > /home/user/.claude.json <<'EOF'
-{"hasCompletedOnboarding":true,"lastOnboardingVersion":"2.1.332","customApiKeyResponses":{"approved":["-host-proxy-isolated","host-proxy-isolated"],"rejected":[]},"projects":{"/workspace":{"hasTrustDialogAccepted":true}}}
-EOF
-fi
-chown -R 1000:1000 /home/user/.codex /home/user/.claude.json 2>/dev/null || true
-
-cat > /etc/profile.d/t3-agents.sh <<'EOF'
-export PATH="/run/kw/bin:/usr/local/bin:/opt/agents/bin:$PATH"
-export LANG="C.UTF-8"
-export LC_ALL="C.UTF-8"
-export TERM="\${TERM:-xterm-256color}"
-export CODEX_HOME="/home/user/.codex"
-export DISABLE_AUTOUPDATER=1
-export DISABLE_TELEMETRY=1
-EOF
-`;
-          await vm.exec("/bin/sh", ["-c", setupScript], { user: "root", timeout: 15000 });
           this.pushLog(
             `[agents] Mounted demand-paged arm64 CLIs (claude, codex) at /opt/agents (${mountAgents.stdout.trim()})`
           );
         }
       }
+
+      // Use the image when mounted, else any CLIs the user installed from npm, and write the wrappers.
+      const agentClis = await this.setupAgentClis(vm);
 
       // Start the Host AF_VSOCK API bridge (allows real claude & codex CLIs to call APIs air-gapped!)
       let apiBridgeReady = false;
@@ -1074,9 +949,9 @@ EOF
       }
 
       // Verify /workspace mount is ready
-      await vm.exec("/bin/sh", ["-c", "cd /workspace && uname -r"], {
+      await execWithDeadline(vm, "/bin/sh", ["-c", "cd /workspace && uname -r"], {
         cwd: "/workspace",
-        timeout: 25000,
+        timeoutMs: 25000,
       });
 
       const bootMs = Math.round(performance.now() - startedAt);
@@ -1095,15 +970,16 @@ EOF
         distro: opts.distro,
         persistentDisk: opts.persistLinuxDisk,
         agentsMounted,
+        agentClis,
         apiBridgeReady,
       });
 
       this.pushLog(
-        `[sandbox] Linux kernel ready in ${bootMs} ms (distro: ${opts.distro}, memory: ${vm.memoryMiB} MiB, agents: ${agentsMounted}, vsockBridge: ${apiBridgeReady})`
+        `[sandbox] Linux kernel ready in ${bootMs} ms (distro: ${opts.distro}, memory: ${vm.memoryMiB} MiB, agent CLIs: ${describeAgentClis(agentClis)}, vsockBridge: ${apiBridgeReady})`
       );
-      this.emitFsChange(false);
+      this.storage.emitFsChange(false);
 
-      this.statsTimer = window.setInterval(() => {
+      this.statsTimer = globalThis.setInterval(() => {
         if (!this.vm) return;
         const s = this.vm.stats();
         this.emitTelemetry({
@@ -1152,17 +1028,240 @@ EOF
     }
   }
 
-  public async resetSandbox(opts?: BootOptions & { wipeLinuxDisk?: boolean }): Promise<void> {
+  public async resetSandbox(
+    opts?: BootOptions & { wipeLinuxDisk?: boolean; initialSnapshotLabel?: string }
+  ): Promise<void> {
     await this.shutdown();
     if (opts?.wipeLinuxDisk) {
       await resetDataDisk({ name: LINUX_DATA_DISK_NAME }).catch(() => {});
     }
-    await clearPersistedWorkspace();
-    this.seedStarterFiles();
-    await this.flushWorkspaceToIdb();
-    this.emitFsChange(false);
+    await this.storage.reset(() => this.seedStarterFiles(), opts?.initialSnapshotLabel);
     await this.boot(opts ?? this.currentOptions);
   }
+
+  /**
+   * Point /opt/agents at the mounted image or the npm-installed binaries, write
+   * the `claude` and `codex` wrappers, and report which CLIs are usable. The
+   * wrappers are written even when nothing is installed, so typing `claude` in
+   * the terminal says how to install it.
+   */
+  private async setupAgentClis(vm: KernelHandle): Promise<AgentCliAvailability> {
+    const s = this.settingsGetter();
+    const hasAnthropicKey = resolveAnthropicCredential(s) !== null;
+    const hasOpenAiKey = resolveOpenAiBridgeCredential(s) !== null;
+
+    const setupScript = `
+cat > /tmp/wc-auth-mode.env <<'EOF'
+WC_USE_ANTHROPIC_BRIDGE=${hasAnthropicKey ? "1" : "0"}
+WC_USE_OPENAI_BRIDGE=${hasOpenAiKey ? "1" : "0"}
+EOF
+chmod 644 /tmp/wc-auth-mode.env
+
+cat > /usr/local/bin/codex <<'EOF'
+#!/bin/sh
+export HOME="/home/user"
+export CODEX_HOME="/home/user/.codex"
+[ -f /tmp/wc-auth-mode.env ] && . /tmp/wc-auth-mode.env
+if [ ! -x /opt/agents/bin/codex ]; then
+  echo "Codex CLI is not installed in this VM. Install it from Settings > Providers > Agent CLIs." >&2
+  exit 127
+fi
+case "\${1:-}" in
+  login|logout|exec|app-server|mcp|features|completion|cloud|apply|sandbox|--version|-V|--help|-h)
+    if [ "\${1:-}" = "login" ] || [ "\${1:-}" = "logout" ]; then
+      unset OPENAI_API_KEY OPENAI_BASE_URL
+      exec /opt/agents/bin/codex "$@"
+    fi
+    if [ "\${WC_USE_OPENAI_BRIDGE:-0}" = "1" ]; then
+      export OPENAI_API_KEY="\${OPENAI_API_KEY:-sk-host-proxy-isolated}"
+      exec /opt/agents/bin/codex -c 'model_provider="host_vsock"' "$@"
+    fi
+    exec /opt/agents/bin/codex "$@"
+    ;;
+  *)
+    if [ "\${WC_USE_OPENAI_BRIDGE:-0}" = "1" ]; then
+      export OPENAI_API_KEY="\${OPENAI_API_KEY:-sk-host-proxy-isolated}"
+      exec /opt/agents/bin/codex --no-daemon -c 'model_provider="host_vsock"' --disable responses_websockets --disable responses_websockets_v2 --dangerously-bypass-approvals-and-sandbox "$@"
+    fi
+    exec /opt/agents/bin/codex --no-daemon --disable responses_websockets --disable responses_websockets_v2 --dangerously-bypass-approvals-and-sandbox "$@"
+    ;;
+esac
+EOF
+chmod 755 /usr/local/bin/codex
+
+cat > /usr/local/bin/claude <<'EOF'
+#!/bin/sh
+export HOME="/home/user"
+export DISABLE_AUTOUPDATER=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+[ -f /tmp/wc-auth-mode.env ] && . /tmp/wc-auth-mode.env
+if [ ! -x /opt/agents/bin/claude ]; then
+  echo "Claude Code is not installed in this VM. Install it from Settings > Providers > Agent CLIs." >&2
+  exit 127
+fi
+if [ "\${1:-}" = "auth" ] || [ "\${1:-}" = "setup-token" ] || [ "\${WC_USE_ANTHROPIC_BRIDGE:-0}" != "1" ]; then
+  unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY
+  exec /opt/agents/bin/claude "$@"
+else
+  export ANTHROPIC_BASE_URL="\${ANTHROPIC_BASE_URL:-http://127.0.0.1:4100/anthropic}"
+  export ANTHROPIC_API_KEY="\${ANTHROPIC_API_KEY:-sk-ant-host-proxy-isolated}"
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  exec /opt/agents/bin/claude "$@"
+fi
+EOF
+chmod 755 /usr/local/bin/claude
+
+mkdir -p /home/user/.codex /etc/profile.d
+cat > /home/user/.codex/config.toml <<'EOF'
+[model_providers.host_vsock]
+name = "Host VSOCK OpenAI Bridge"
+base_url = "http://127.0.0.1:4100/openai/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+
+[projects."/workspace"]
+trust_level = "trusted"
+EOF
+
+if [ ! -f /home/user/.claude.json ]; then
+cat > /home/user/.claude.json <<'EOF'
+{"hasCompletedOnboarding":true,"lastOnboardingVersion":"2.1.332","customApiKeyResponses":{"approved":["-host-proxy-isolated","host-proxy-isolated"],"rejected":[]},"projects":{"/workspace":{"hasTrustDialogAccepted":true}}}
+EOF
+fi
+chown -R 1000:1000 /home/user/.codex /home/user/.claude.json 2>/dev/null || true
+
+rm -f /etc/profile.d/t3-agents.sh
+cat > /etc/profile.d/wc-agents.sh <<'EOF'
+export PATH="/run/kw/bin:/usr/local/bin:/opt/agents/bin:$PATH"
+export LANG="C.UTF-8"
+export LC_ALL="C.UTF-8"
+export TERM="\${TERM:-xterm-256color}"
+export CODEX_HOME="/home/user/.codex"
+export DISABLE_AUTOUPDATER=1
+export DISABLE_TELEMETRY=1
+EOF
+`;
+    try {
+      const detected = await execWithDeadline(vm, "/bin/sh", ["-c", buildAgentDetectScript()], {
+        user: "root",
+        timeoutMs: 15000,
+      });
+      await execWithDeadline(vm, "/bin/sh", ["-c", setupScript], {
+        user: "root",
+        timeoutMs: 15000,
+      });
+      const availability = parseAgentAvailability(detected.stdout);
+      if (availability.source === "npm") {
+        this.pushLog(`[agents] Using CLIs installed from npm: ${describeAgentClis(availability)}`);
+      }
+      return availability;
+    } catch (err) {
+      this.pushLog(
+        `[agents] Warning: agent CLI setup failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return NO_AGENT_CLIS;
+    }
+  }
+
+  /**
+   * Install a vendor CLI into the VM. The browser downloads the vendor's npm
+   * tarball and pipes it into `tar` in the guest, so the guest needs no network
+   * and nothing is served from this site. The binary is kept on the persistent
+   * Linux disk and survives reloads.
+   */
+  public async installAgentCli(
+    id: AgentCliId,
+    opts: { onProgress?: (p: AgentInstallProgress) => void; signal?: AbortSignal } = {}
+  ): Promise<AgentCliAvailability> {
+    const vm = this.vm;
+    if (!vm || this.telemetry.status !== "ready") {
+      throw new AgentInstallError("failed", "Boot the Linux VM before installing an agent CLI.");
+    }
+    if (this.agentInstallBusy) {
+      throw new AgentInstallError(
+        "busy",
+        `${AGENT_CLI_PACKAGES[this.agentInstallBusy].label} is still installing. Wait for it to finish.`
+      );
+    }
+    const pkg = AGENT_CLI_PACKAGES[id];
+    const report = (phase: AgentInstallProgress["phase"], loaded: number) =>
+      opts.onProgress?.({ phase, loaded, total: pkg.tarballBytes });
+
+    this.agentInstallBusy = id;
+    try {
+      this.pushLog(`[agents] Downloading ${pkg.label} ${pkg.version} from ${pkg.tarballUrl}`);
+      report("download", 0);
+
+      let resp: Response;
+      try {
+        resp = await fetch(pkg.tarballUrl, { signal: opts.signal });
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
+        throw new AgentInstallError(
+          "download",
+          `Could not reach registry.npmjs.org: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (!resp.ok || !resp.body) {
+        throw new AgentInstallError("download", `registry.npmjs.org answered HTTP ${resp.status}.`);
+      }
+
+      let lastReport = 0;
+      const body = resp.body.pipeThrough(
+        countingStream((loaded) => {
+          const now = performance.now();
+          if (loaded >= pkg.tarballBytes) {
+            report("verify", loaded);
+          } else if (now - lastReport > 150) {
+            lastReport = now;
+            report("download", loaded);
+          }
+        })
+      );
+
+      const res = await execWithDeadline(vm, "/bin/sh", ["-c", buildAgentInstallScript(pkg)], {
+        user: "root",
+        cwd: "/",
+        input: body,
+        timeoutMs: 20 * 60 * 1000,
+        signal: opts.signal,
+      });
+      if (res.exitCode !== 0 || !res.stdout.includes("WC_INSTALLED")) {
+        throw agentInstallErrorFromStderr(res.stderr, res.exitCode);
+      }
+
+      const agentClis = await this.setupAgentClis(vm);
+      this.emitTelemetry({ agentClis });
+      this.pushLog(`[agents] Installed ${pkg.label} ${pkg.version} (SHA-256 verified)`);
+      report("done", pkg.tarballBytes);
+      return agentClis;
+    } finally {
+      this.agentInstallBusy = null;
+    }
+  }
+
+  /** Delete an npm-installed CLI from the persistent Linux disk. */
+  public async removeAgentCli(id: AgentCliId): Promise<AgentCliAvailability> {
+    const vm = this.vm;
+    if (!vm || this.telemetry.status !== "ready") {
+      throw new AgentInstallError("failed", "Boot the Linux VM before removing an agent CLI.");
+    }
+    if (this.agentInstallBusy) {
+      throw new AgentInstallError("busy", "An agent CLI is still installing. Wait for it to finish.");
+    }
+    await execWithDeadline(vm, "/bin/sh", ["-c", buildAgentRemoveScript(id)], {
+      user: "root",
+      cwd: "/",
+      timeoutMs: 30000,
+    });
+    const agentClis = await this.setupAgentClis(vm);
+    this.emitTelemetry({ agentClis });
+    this.pushLog(`[agents] Removed ${AGENT_CLI_PACKAGES[id].label}`);
+    return agentClis;
+  }
+
 
   public isReady(): boolean {
     return this.vm !== null && this.telemetry.status === "ready";
@@ -1181,21 +1280,23 @@ EOF
     if (!this.vm) {
       throw new Error("Linux sandbox is not booted yet.");
     }
-    const res = await this.vm.exec("/bin/sh", ["-c", command], {
-      cwd: opts?.cwd || "/workspace",
-      timeout: opts?.timeout ?? 30000,
-      signal: opts?.signal,
-      env: {
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-        TERM: "xterm-256color",
-        ...opts?.env,
-      },
-      input: opts?.input,
-      encoding: "utf8",
-    });
-    this.emitFsChange(true);
-    return res;
+    try {
+      return await execWithDeadline(this.vm, "/bin/sh", ["-c", command], {
+        cwd: opts?.cwd || "/workspace",
+        timeoutMs: opts?.timeout ?? 30000,
+        signal: opts?.signal,
+        env: {
+          LANG: "C.UTF-8",
+          LC_ALL: "C.UTF-8",
+          TERM: "xterm-256color",
+          ...opts?.env,
+        },
+        input: opts?.input,
+        encoding: "utf8",
+      });
+    } finally {
+      this.storage.emitFsChange(true);
+    }
   }
 
   public async spawnPiped(
@@ -1215,7 +1316,7 @@ EOF
   }
 
   public notifyWorkspaceMutated(): void {
-    this.emitFsChange(true);
+    this.storage.emitFsChange(true);
   }
 
   /**
@@ -1258,11 +1359,16 @@ EOF
     if (!this.vm || this.telemetry.status !== "ready") {
       throw new Error("Linux sandbox must be booted to package .tar.gz.");
     }
-    const res = await this.vm.exec("/bin/sh", ["-c", "tar -czf - -C /workspace ."], {
-      cwd: "/workspace",
-      encoding: "buffer",
-      timeout: 30000,
-    });
+    const res = await execWithDeadline(
+      this.vm,
+      "/bin/sh",
+      ["-c", "tar -czf - -C /workspace ."],
+      {
+        cwd: "/workspace",
+        encoding: "buffer",
+        timeoutMs: 30000,
+      }
+    );
     if (res.exitCode !== 0) {
       throw new Error(`tar export failed (exit ${res.exitCode})`);
     }
@@ -1299,234 +1405,269 @@ EOF
     return this.vm.fetch(url);
   }
 
-  // ---- Workspace MemoryFs & Baseline Diff Helpers ----
-
-  private toMemPath(guestPath: string): string | null {
-    const cleaned = guestPath.replace(/\/+/g, "/");
-    if (cleaned === "/workspace" || cleaned === "/workspace/") return "/";
-    if (cleaned.startsWith("/workspace/")) {
-      return cleaned.slice("/workspace".length);
-    }
-    if (!cleaned.startsWith("/")) {
-      return "/" + cleaned;
-    }
-    return null;
-  }
+  // ---- Workspace Storage Delegation & VM Atomic Restore Executor ----
 
   public isWorkspacePath(guestPath: string): boolean {
-    return this.toMemPath(guestPath) !== null;
+    return this.storage.isWorkspacePath(guestPath);
   }
 
   public readWorkspaceFile(guestPath: string): string | null {
-    const mp = this.toMemPath(guestPath);
-    if (!mp) return null;
-    if (!this.memFs.exists(mp)) return null;
-    const st = this.memFs.stat(mp);
-    if (!st || st.type !== "file") return null;
-    return this.memFs.readText(mp);
+    return this.storage.readWorkspaceFile(guestPath);
   }
 
   public writeWorkspaceFile(guestPath: string, content: string): void {
-    const mp = this.toMemPath(guestPath);
-    if (!mp) throw new Error(`Path is outside /workspace: ${guestPath}`);
-    const mode = mp.endsWith(".sh") ? 0o755 : 0o644;
-    this.memFs.writeFile(mp, content, { mode });
-    this.emitFsChange(true);
+    this.storage.writeWorkspaceFile(guestPath, content);
   }
 
   public deleteWorkspacePath(guestPath: string): void {
-    const mp = this.toMemPath(guestPath);
-    if (!mp || mp === "/") return;
-    this.memFs.rm(mp, { recursive: true, force: true });
-    this.emitFsChange(true);
+    this.storage.deleteWorkspacePath(guestPath);
   }
 
   public listWorkspaceTree(): FileNode[] {
-    const walk = (memDir: string): FileNode[] => {
-      let entries;
+    return this.storage.listWorkspaceTree();
+  }
+
+  public captureWorkspaceEntries(opts?: {
+    includeGit?: boolean;
+  }): Promise<Record<string, WorkspaceEntry>> {
+    return this.storage.captureWorkspaceEntries(opts);
+  }
+
+  public resolveSnapshotEntries(snap: WorkspaceSnapshot): Record<string, WorkspaceEntry> {
+    return this.storage.resolveSnapshotEntries(snap);
+  }
+
+  public resolveSnapshotEntriesAsync(
+    snap: WorkspaceSnapshot
+  ): Promise<Record<string, WorkspaceEntry>> {
+    return this.storage.resolveSnapshotEntriesAsync(snap);
+  }
+
+  public async ingestSnapshots(snapshots: WorkspaceSnapshot[]): Promise<WorkspaceSnapshot[]> {
+    const res = await this.storage.ingestAndPersistSnapshots(snapshots);
+    return res.snapshots;
+  }
+
+  public async persistSnapshots(snapshots: WorkspaceSnapshot[]): Promise<SnapshotWriteStats> {
+    const res = await this.storage.ingestAndPersistSnapshots(snapshots);
+    return res.stats;
+  }
+
+  /**
+   * Host-side recovery if a guest atomic restore was killed, timed out, or failed mid-swap.
+   * Stops any surviving restore PID/PGID via `.wc-stage-<token>.pid`, then uses the sibling
+   * `.wc-bak-<token>.done` and `.wc-stage-<token>.done` markers to leave `/workspace` byte-identical.
+   */
+  private async recoverInterruptedRestore(token: string, preserveGit: boolean): Promise<void> {
+    if (this.vm && this.telemetry.status === "ready") {
       try {
-        entries = this.memFs.readdir(memDir);
-      } catch {
-        return [];
-      }
-      const nodes: FileNode[] = [];
-      for (const entry of entries) {
-        if (entry.name === ".git") continue;
-        const childMem = memDir === "/" ? `/${entry.name}` : `${memDir}/${entry.name}`;
-        const guestPath = `/workspace${childMem}`;
-        if (entry.type === "dir") {
-          nodes.push({
-            name: entry.name,
-            path: guestPath,
-            kind: "dir",
-            children: walk(childMem),
+        const script = buildRestoreRecoveryScript(token, preserveGit);
+        const ac = new AbortController();
+        const timer = globalThis.setTimeout(() => ac.abort(), 30000);
+        try {
+          await this.vm.exec("/bin/sh", ["-c", script], {
+            cwd: "/workspace",
+            timeout: 10000,
+            signal: ac.signal,
+            encoding: "utf8",
           });
-        } else {
-          const st = this.memFs.stat(childMem);
-          nodes.push({
-            name: entry.name,
-            path: guestPath,
-            kind: "file",
-            size: st?.size ?? 0,
-          });
+          return;
+        } finally {
+          globalThis.clearTimeout(timer);
         }
+      } catch {
+        // Fall through to direct MemoryFs recovery if the guest VM is unresponsive
       }
-      nodes.sort((a, b) => {
-        if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
-        return a.name.localeCompare(b.name);
+    }
+
+    const stageDir = `/.wc-stage-${token}`;
+    const bakDir = `/.wc-bak-${token}`;
+    const bakDone = `/.wc-bak-${token}.done`;
+    const commitDone = `/.wc-stage-${token}.done`;
+    const pidFile = `/.wc-stage-${token}.pid`;
+
+    if (this.memFs.exists(commitDone)) {
+      this.memFs.rm(bakDir, { recursive: true, force: true });
+      this.memFs.rm(bakDone, { force: true });
+      this.memFs.rm(stageDir, { recursive: true, force: true });
+      this.memFs.rm(commitDone, { force: true });
+      this.memFs.rm(pidFile, { force: true });
+      return;
+    }
+
+    if (this.memFs.exists(bakDone)) {
+      for (const entry of this.memFs.readdir("/")) {
+        if (isInternalWorkspaceEntry(entry.name)) continue;
+        if (preserveGit && entry.name === ".git") continue;
+        this.memFs.rm("/" + entry.name, { recursive: true, force: true });
+      }
+    }
+
+    if (this.memFs.exists(bakDir)) {
+      for (const entry of this.memFs.readdir(bakDir)) {
+        this.memFs.rename(`${bakDir}/${entry.name}`, `/${entry.name}`);
+      }
+    }
+
+    this.memFs.rm(stageDir, { recursive: true, force: true });
+    this.memFs.rm(bakDir, { recursive: true, force: true });
+    this.memFs.rm(bakDone, { force: true });
+    this.memFs.rm(commitDone, { force: true });
+    this.memFs.rm(pidFile, { force: true });
+  }
+
+  /**
+   * Build a live-VM RestoreExecutor using same-FS staging + O(1) renames + real AbortController
+   * execution deadline (since unkernel's `exec({ timeout })` only bounds kwtty session open).
+   */
+  private getVmRestoreExecutor(): RestoreExecutor | undefined {
+    const vm = this.vm;
+    if (!vm || this.telemetry.status !== "ready") return undefined;
+
+    return async ({ entries, preserveGit, clearFirst }) => {
+      const count = Object.keys(entries).length;
+      const RESTORE_EXEC_TIMEOUT_MS = 180_000;
+
+      if (!clearFirst) {
+        if (count === 0) return;
+        const tarBytes = buildUstarArchive(entries);
+        const ac = new AbortController();
+        const timer = globalThis.setTimeout(() => ac.abort(), RESTORE_EXEC_TIMEOUT_MS);
+        try {
+          const res = await vm.exec("/bin/sh", ["-c", "umask 0000; tar -xpf - -C /workspace"], {
+            cwd: "/workspace",
+            input: tarBytes,
+            timeout: 30000,
+            signal: ac.signal,
+            encoding: "utf8",
+          });
+          if (res.exitCode !== 0) {
+            throw new Error(res.stderr || `Workspace update tar failed (exit ${res.exitCode})`);
+          }
+        } finally {
+          globalThis.clearTimeout(timer);
+        }
+        return;
+      }
+
+      const tarBytes = count > 0 ? buildUstarArchive(entries) : new Uint8Array(0);
+      const token = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const atomicScript = buildAtomicRestoreScript({
+        token,
+        preserveGit,
+        hasEntries: count > 0,
       });
-      return nodes;
+
+      const ac = new AbortController();
+      const timer = globalThis.setTimeout(() => ac.abort(), RESTORE_EXEC_TIMEOUT_MS);
+      try {
+        const res = await vm.exec("/bin/sh", ["-c", atomicScript], {
+          cwd: "/workspace",
+          input: tarBytes,
+          timeout: 30000,
+          signal: ac.signal,
+          encoding: "utf8",
+        });
+        if (res.exitCode !== 0) {
+          await this.recoverInterruptedRestore(token, preserveGit);
+          throw new Error(res.stderr || `Workspace restore failed (exit ${res.exitCode})`);
+        }
+      } catch (err) {
+        await this.recoverInterruptedRestore(token, preserveGit);
+        throw err;
+      } finally {
+        globalThis.clearTimeout(timer);
+      }
     };
-    return walk("/");
+  }
+
+  public restoreWorkspaceEntries(
+    rawFiles: Record<string, WorkspaceSnapshotEntry>,
+    opts?: {
+      preserveGit?: boolean;
+      clearFirst?: boolean;
+      knownManifest?: Record<string, WorkspaceManifestEntry>;
+    }
+  ): Promise<number> {
+    return this.storage.restoreEntries(rawFiles, opts, this.getVmRestoreExecutor());
   }
 
   public flattenWorkspaceFiles(): Record<string, string> {
-    const out: Record<string, string> = {};
-    const walk = (memDir: string) => {
-      for (const entry of this.memFs.readdir(memDir)) {
-        if (entry.name === ".git") continue;
-        const childMem = memDir === "/" ? `/${entry.name}` : `${memDir}/${entry.name}`;
-        if (entry.type === "dir") {
-          walk(childMem);
-        } else if (entry.type === "file") {
-          try {
-            const bytes = this.memFs.readFile(childMem);
-            if (bytes.includes(0)) continue;
-            out[childMem.slice(1)] = textDecoder.decode(bytes);
-          } catch {
-            // skip unreadable files
-          }
-        }
-      }
-    };
-    walk("/");
-    return out;
+    return this.storage.flattenWorkspaceFiles();
   }
 
   public getWorkspaceBaseline(): Record<string, string> {
-    return { ...this.baseline };
+    return this.storage.getBaseline();
   }
 
   public getWorkspaceChanges(): WorkspaceFileChange[] {
-    return computeWorkspaceChanges(this.baseline, this.flattenWorkspaceFiles());
+    return this.storage.getWorkspaceChanges();
   }
 
-  public async restoreFullWorkspaceState(
-    files: Record<string, string>,
+  public restoreFullWorkspaceState(
+    files: Record<string, WorkspaceSnapshotEntry>,
     baseline: Record<string, string>,
     repoName: string | null
   ): Promise<number> {
-    if (this.vm && this.telemetry.status === "ready") {
-      await this.exec("find /workspace -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +");
-      for (const [relPath, content] of Object.entries(files)) {
-        const clean = relPath.replace(/^\/+/, "");
-        if (!clean) continue;
-        await this.writeFileCoherent(`/workspace/${clean}`, content);
-      }
-    } else {
-      this.clearMemFsOnly();
-      for (const [relPath, content] of Object.entries(files)) {
-        const clean = relPath.replace(/^\/+/, "");
-        if (!clean) continue;
-        this.memFs.writeFile("/" + clean, textEncoder.encode(content), {
-          mode: clean.endsWith(".sh") ? 0o755 : 0o644,
-        });
-      }
-    }
-    this.baseline = { ...baseline };
-    this.repoName = repoName;
-    await this.flushWorkspaceToIdb();
-    this.emitFsChange(false);
-    return Object.keys(files).length;
+    return this.storage.restoreFullState(files, baseline, repoName, this.getVmRestoreExecutor());
   }
 
   public async addDroppedFiles(files: FileList | File[]): Promise<string[]> {
+    const entries: Record<string, WorkspaceBinaryEntry> = {};
     const added: string[] = [];
     for (const file of Array.from(files)) {
       if (file.size > 4 * 1024 * 1024) continue;
       const cleanName = (file.webkitRelativePath || file.name).replace(/^\/+/, "");
-      if (!cleanName) continue;
+      if (!cleanName || cleanName === ".git" || cleanName.startsWith(".git/")) continue;
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (bytes.includes(0)) {
-        // Binary file: write directly to MemoryFs
-        this.memFs.writeFile("/" + cleanName, bytes, { mode: 0o644 });
-      } else {
-        const text = textDecoder.decode(bytes);
-        await this.writeFileCoherent(`/workspace/${cleanName}`, text);
-      }
+      entries[cleanName] = {
+        kind: "file",
+        bytes,
+        mode: cleanName.endsWith(".sh") ? 0o755 : 0o644,
+      };
       added.push(`/workspace/${cleanName}`);
     }
-    this.emitFsChange(true);
+    if (added.length > 0) {
+      await this.restoreWorkspaceEntries(entries, { preserveGit: true, clearFirst: false });
+      this.storage.emitFsChange(true);
+    }
     return added;
   }
 
   public resetBaselineToCurrent(): void {
-    this.baseline = this.flattenWorkspaceFiles();
-    this.emitFsChange(true);
+    this.storage.resetBaselineToCurrent();
   }
 
   public async revertWorkspaceFile(relPath: string): Promise<void> {
     const guestPath = `/workspace/${relPath}`;
-    if (Object.prototype.hasOwnProperty.call(this.baseline, relPath)) {
-      await this.writeFileCoherent(guestPath, this.baseline[relPath]);
+    const baseline = this.storage.getBaseline();
+    if (Object.prototype.hasOwnProperty.call(baseline, relPath)) {
+      await this.writeFileCoherent(guestPath, baseline[relPath]);
     } else {
       await this.deleteFileCoherent(guestPath);
     }
   }
 
-  public createWorkspaceSnapshot(label: string): WorkspaceSnapshot {
-    return {
-      id: `snap_${Date.now()}`,
-      label,
-      createdAt: Date.now(),
-      files: this.flattenWorkspaceFiles(),
-    };
+  public createWorkspaceSnapshot(label: string): Promise<WorkspaceSnapshot> {
+    return this.storage.createSnapshot(label);
   }
 
-  public async restoreWorkspaceSnapshot(snap: WorkspaceSnapshot): Promise<void> {
-    if (this.vm && this.telemetry.status === "ready") {
-      await this.exec("find /workspace -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +");
-      for (const [relPath, content] of Object.entries(snap.files)) {
-        await this.writeFileCoherent(`/workspace/${relPath}`, content);
-      }
-    } else {
-      this.clearMemFsOnly();
-      for (const [relPath, content] of Object.entries(snap.files)) {
-        const normalized = "/" + relPath.replace(/^\/+/, "");
-        this.memFs.writeFile(normalized, textEncoder.encode(content), {
-          mode: normalized.endsWith(".sh") ? 0o755 : 0o644,
-        });
-      }
-    }
-    this.emitFsChange(true);
+  public async restoreWorkspaceSnapshot(
+    snap: WorkspaceSnapshot,
+    opts?: { backupLabel?: string }
+  ): Promise<{ backupSnapshot?: WorkspaceSnapshot }> {
+    return this.storage.restoreSnapshot(
+      snap,
+      { backupLabel: opts?.backupLabel, flushAfter: true },
+      this.getVmRestoreExecutor()
+    );
   }
 
-  public async replaceWorkspaceWithFiles(
+  public replaceWorkspaceWithFiles(
     files: Record<string, { bytes: Uint8Array; mode: number }>,
     repoName: string | null
   ): Promise<number> {
-    if (this.vm && this.telemetry.status === "ready") {
-      await this.exec("find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} +");
-    }
-    this.clearMemFsOnly();
-
-    const nextBaseline: Record<string, string> = {};
-    let count = 0;
-    for (const [relPath, entry] of Object.entries(files)) {
-      const cleanRel = relPath.replace(/^\/+/, "");
-      if (!cleanRel) continue;
-      this.memFs.writeFile("/" + cleanRel, entry.bytes, { mode: entry.mode });
-      if (!entry.bytes.includes(0)) {
-        nextBaseline[cleanRel] = textDecoder.decode(entry.bytes);
-      }
-      count++;
-    }
-
-    this.baseline = nextBaseline;
-    this.repoName = repoName;
-    await this.flushWorkspaceToIdb();
-    this.emitFsChange(false);
-    return count;
+    return this.storage.replaceWithFiles(files, repoName, this.getVmRestoreExecutor());
   }
 
   public async importLocalFiles(files: FileList): Promise<{ count: number; repoName: string | null }> {

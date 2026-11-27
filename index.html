@@ -3,31 +3,54 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WASMCode · Browser Wasm Linux Agent Workbench</title>
+    <title>WASMCode · Claude Code and Codex in a browser tab</title>
+    <meta
+      name="description"
+      content="A coding-agent workbench that runs the Claude Code and Codex CLIs inside a Linux VM in your browser tab. No server-side sandbox; built on unkernel."
+    />
+    <meta property="og:title" content="WASMCode · Claude Code and Codex in a browser tab" />
+    <meta
+      property="og:description"
+      content="A coding-agent workbench that runs the Claude Code and Codex CLIs inside a Linux VM in your browser tab. No server-side sandbox; built on unkernel."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="color-scheme" content="dark light" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23f4f4f5'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='ui-monospace,Menlo,monospace' font-size='13' font-weight='700' fill='%2309090b'%3EWC%3C/text%3E%3C/svg%3E"
+    />
     <script>
-      // Auto-enable Cross-Origin Isolation (SharedArrayBuffer / SMP Wasm) on static hosts like GitHub Pages
+      // Static hosts such as GitHub Pages cannot send COOP/COEP headers, so a service worker adds
+      // them. The page that registers the worker is not yet isolated: reload it once, as soon as the
+      // worker controls it, however the registration and activation happen to be ordered.
       (function () {
         if (window.crossOriginIsolated || !("serviceWorker" in navigator) || !window.isSecureContext) {
           return;
         }
         var reloadKey = "wasmcode:coi-reloaded";
+        var reloadOnce = function () {
+          if (window.crossOriginIsolated || sessionStorage.getItem(reloadKey)) return;
+          sessionStorage.setItem(reloadKey, "1");
+          window.location.reload();
+        };
+        navigator.serviceWorker.addEventListener("controllerchange", reloadOnce);
         navigator.serviceWorker
           .register("./coi-serviceworker.js")
           .then(function (reg) {
-            reg.addEventListener("updatefound", function () {
-              var worker = reg.installing;
+            var watch = function (worker) {
               if (!worker) return;
+              if (worker.state === "activated") {
+                reloadOnce();
+                return;
+              }
               worker.addEventListener("statechange", function () {
-                if (worker.state === "activated" && !window.crossOriginIsolated && !sessionStorage.getItem(reloadKey)) {
-                  sessionStorage.setItem(reloadKey, "1");
-                  window.location.reload();
-                }
+                if (worker.state === "activated") reloadOnce();
               });
+            };
+            watch(reg.installing || reg.waiting || reg.active);
+            reg.addEventListener("updatefound", function () {
+              watch(reg.installing);
             });
-            if (reg.active && !window.crossOriginIsolated && !sessionStorage.getItem(reloadKey)) {
-              sessionStorage.setItem(reloadKey, "1");
-              window.location.reload();
-            }
           })
           .catch(function () {});
       })();

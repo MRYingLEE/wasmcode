@@ -1,4 +1,5 @@
 import type { SandboxKernel } from "../sandbox/kernelManager";
+import { ExecTimeoutError } from "../sandbox/vmExec";
 import type { DiffLine } from "../types";
 import { computeLineDiff } from "./diff";
 
@@ -161,20 +162,41 @@ export async function executeTool(
         const command = String(input.command ?? "");
         const cwd = input.cwd ? resolvePath(String(input.cwd)) : "/workspace";
         const timeout = typeof input.timeout_ms === "number" ? input.timeout_ms : 30000;
-        const res = await sandbox.exec(command, { cwd, timeout, signal });
-        const stdout = res.stdout.slice(0, 20000);
-        const stderr = res.stderr.slice(0, 12000);
-        const parts: string[] = [];
-        if (stdout) parts.push(stdout);
-        if (stderr) parts.push(`[stderr]\n${stderr}`);
-        parts.push(`[exit code: ${res.exitCode ?? "signal"}]`);
-        return {
-          content: parts.join("\n"),
-          isError: res.exitCode !== 0,
-          stdout,
-          stderr,
-          exitCode: res.exitCode,
-        };
+        try {
+          const res = await sandbox.exec(command, { cwd, timeout, signal });
+          const stdout = res.stdout.slice(0, 20000);
+          const stderr = res.stderr.slice(0, 12000);
+          const parts: string[] = [];
+          if (stdout) parts.push(stdout);
+          if (stderr) parts.push(`[stderr]\n${stderr}`);
+          parts.push(`[exit code: ${res.exitCode ?? "signal"}]`);
+          return {
+            content: parts.join("\n"),
+            isError: res.exitCode !== 0,
+            stdout,
+            stderr,
+            exitCode: res.exitCode,
+          };
+        } catch (err) {
+          if (err instanceof ExecTimeoutError) {
+            const stdout = err.stdout.slice(0, 20000);
+            const stderr = err.stderr.slice(0, 12000);
+            const parts: string[] = [];
+            if (stdout) parts.push(stdout);
+            if (stderr) parts.push(`[stderr]\n${stderr}`);
+            parts.push(
+              `[killed: command timed out after ${err.timeoutMs}ms. Long-running servers or watchers must be started in the background (e.g. \`nohup <cmd> >/tmp/server.log 2>&1 &\`) so the command exits cleanly.]`
+            );
+            return {
+              content: parts.join("\n"),
+              isError: true,
+              stdout,
+              stderr,
+              exitCode: null,
+            };
+          }
+          throw err;
+        }
       }
 
       case "Read": {

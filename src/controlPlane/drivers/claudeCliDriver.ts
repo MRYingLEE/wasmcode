@@ -1,5 +1,6 @@
 import { summarizeToolInput } from "../../agent/tools";
 import type { ToolCallItem } from "../../types";
+import { resolveAnthropicCredential } from "../credentials";
 import { GUEST_API_PROXY_PORT } from "../vsockApiBridge";
 import type { DriverTurnParams, DriverTurnResult, ProviderDriver } from "./types";
 
@@ -19,15 +20,13 @@ export class ClaudeCliDriver implements ProviderDriver {
     const { thread, userInput, sandbox, settings, signal, onMessageUpsert, onExternalSessionId } = params;
 
     const telemetry = sandbox.getTelemetry();
-    if (!telemetry.agentsMounted) {
+    if (!telemetry.agentClis.claude) {
       throw new Error(
-        "Real Claude Code CLI binary is not mounted (/opt/agents/bin/claude). Enable 'Mount Real Agent CLIs' in Settings and reboot."
+        "Claude Code is not installed in this VM. Open Settings → Providers → Agent CLIs and install it (a one-time 176 MB download from npm)."
       );
     }
 
-    const hasHostKey = Boolean(
-      settings.anthropicApiKey.trim() || (settings.provider === "anthropic" && settings.apiKey.trim())
-    );
+    const hasHostKey = resolveAnthropicCredential(settings) !== null;
     if (!hasHostKey && !telemetry.networkEnabled) {
       throw new Error(
         "Claude Code CLI needs either an Anthropic API key in Settings (for air-gapped AF_VSOCK proxy) OR Wisp Networking enabled (to use `claude auth login` OAuth subscription)."

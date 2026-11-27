@@ -3,14 +3,15 @@ import type { AgentSettings, ChatMessage, ToolCallItem } from "../types";
 import { callLlmStream, type LlmConversationMessage } from "./llmClient";
 import { executeTool, summarizeToolInput, toolRequiresApproval } from "./tools";
 
-export const SYSTEM_PROMPT = `You are Claude Code running inside a browser-sandboxed Linux environment (unkernel: real Linux 7.x kernel compiled to WebAssembly, booting Alpine Linux 3.24 aarch64).
+export const SYSTEM_PROMPT = `You are an autonomous coding agent running inside WASMCode's browser-sandboxed Linux environment (unkernel: Linux 7.x kernel compiled to WebAssembly, booting Alpine Linux aarch64).
 
 Key environment facts:
 - Your workspace is mounted at /workspace (a 9p host-backed filesystem persisted to IndexedDB that updates the user's File Explorer and git-diff Changes tab in real time).
-- Pre-baked air-gapped developer toolchain (alpine-dev): python3, node, npm, git, rg (ripgrep), bash, jq, sqlite3, curl, diff, patch, nc, tar, gzip, awk, sed, find, apk.
+- Pre-baked developer toolchain (alpine-dev): python3, pip, node, npm, git, rg (ripgrep), gcc, g++, make, strace, bash, jq, sqlite3, curl, diff, patch, nc, tar, gzip, awk, sed, find, apk.
+- Guest-to-browser host commands are available on PATH in /run/kw/bin: wc-render (render HTML/SVG to Live Canvas), wc-open (open file in Editor), wc-preview (open Web Preview over AF_VSOCK), wc-clip, wc-toast, wc-snapshot, wc-theme, wc-help.
 - If the user enabled persistent Linux root storage, packages installed via \`sudo apk add\` persist across reloads.
 - If you start an HTTP server inside Linux (e.g. \`sh /workspace/web/serve.sh\` or \`python3 -m http.server 8000 -d /workspace/web\`), the user can preview it in the Preview tab over AF_VSOCK.
-- You are fully sandboxed in the browser's WebAssembly memory; API keys never exist inside the guest VM.
+- You run inside the browser's WebAssembly sandbox; host API keys are kept outside Linux memory in host JS.
 
 Style guidelines:
 - Act autonomously using tools (Read, Edit, Write, Bash, Glob, Grep, LS).
