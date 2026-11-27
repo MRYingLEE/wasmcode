@@ -211,18 +211,27 @@ function buildRuntimeSpecs(
   return { netSpec, disks };
 }
 
-async function probeAssetAvailable(url: string): Promise<boolean> {
+type AssetProbe = "present" | "absent" | "unknown";
+
+/**
+ * Ask a static host whether an image exists. "unknown" means the host did not
+ * answer in time, which is not the same as a missing file.
+ *
+ * The probe is a one-byte Range request, the same kind the VM sends. A HEAD
+ * makes a CDN compress the whole image to compute its length, which took 15 s
+ * for alpine-dev.erofs on a cold GitHub Pages cache.
+ */
+async function probeAsset(url: string): Promise<AssetProbe> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 20_000);
   try {
-    const controller = new AbortController();
-    const timer = globalThis.setTimeout(() => controller.abort(), 3500);
-    try {
-      const resp = await fetch(url, { method: "HEAD", signal: controller.signal });
-      return resp.ok;
-    } finally {
-      globalThis.clearTimeout(timer);
-    }
+    const resp = await fetch(url, { headers: { Range: "bytes=0-0" }, signal: controller.signal });
+    resp.body?.cancel().catch(() => {});
+    return resp.ok ? "present" : "absent";
   } catch {
-    return false;
+    return "unknown";
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
 
@@ -862,7 +871,9 @@ export class SandboxKernel {
       // Probe optional large images so lightweight static deployments (e.g. GitHub Pages) degrade gracefully
       let effectiveDistro: DistroProfile = opts.distro;
       let distroUrl = getDistroUrl(effectiveDistro);
-      if (effectiveDistro === "alpine-dev" && !(await probeAssetAvailable(distroUrl))) {
+      // Fall back only when the host says the image is missing. A slow or failed
+      // probe keeps alpine-dev, and the boot reports the real error if there is one.
+      if (effectiveDistro === "alpine-dev" && (await probeAsset(distroUrl)) === "absent") {
         this.pushLog("[distro] alpine-dev.erofs not present on this host — falling back to alpine.erofs (minimal)");
         effectiveDistro = "alpine-minimal";
         distroUrl = getDistroUrl("alpine-minimal");
@@ -870,7 +881,7 @@ export class SandboxKernel {
 
       const agentsUrl = getAgentsDiskUrl();
       const agentsAvailable =
-        opts.enableRealClis && agentsUrl !== null && (await probeAssetAvailable(agentsUrl));
+        opts.enableRealClis && agentsUrl !== null && (await probeAsset(agentsUrl)) === "present";
       if (opts.enableRealClis && agentsUrl !== null && !agentsAvailable) {
         this.pushLog(`[agents] No agents image at ${agentsUrl}; CLIs can be installed from npm instead`);
       }
