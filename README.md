@@ -10,6 +10,18 @@ Try it at [northcutted.github.io/wasmcode](https://northcutted.github.io/wasmcod
 
 The VM is [`unkernel`](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly. WASMCode is the agent workbench built on top of it.
 
+## Why
+
+Mostly for fun. `unkernel` boots a real Linux kernel in a browser tab in about a second, and the next question was whether Claude Code and Codex would run on it unmodified. They do.
+
+It turned out to be useful for a few things:
+
+- The sandbox costs nothing to run. The site is static files, so there is no container to provision and no server to pay for.
+- The agents run with their permission prompts off, in a VM that sees only the files you give it. To throw the machine away, close the tab.
+- You can try an agent CLI on a computer where you cannot install anything.
+
+It is not a faster way to work. Compiles are slow and memory stops at 2 GB. Read [Limits](#limits).
+
 ## What unkernel does and what WASMCode adds
 
 `unkernel` does the hard part. It provides the Linux 7.3 kernel, the `aarch64` emulator, block devices, the 9p file mount, `AF_VSOCK`, ptys, RAM snapshots, and the Wisp network backend.
@@ -46,7 +58,7 @@ You need Chrome or Edge 137+, Firefox 153+, or Safari 27+, on a desktop. The VM 
 A first visit opens a setup screen. Nothing downloads until you click **Boot Linux**.
 
 1. Check **Claude Code**, **Codex**, or both. Setup installs each one from npm after the VM boots.
-2. For each agent, choose **API key** and paste a key, or choose the subscription option.
+2. For each agent, choose how to sign in: **Later**, **API key**, or **Subscription**. **Later** is the default, so setup asks for no credentials unless you choose to give one.
 3. Choose **Empty workspace**, or **Demo project** for a small Python repo with a failing test. With no agent checked, a scripted agent fixes the demo and needs no key.
 4. Click **Boot Linux**.
 
@@ -54,7 +66,9 @@ You then land in an empty thread on the agent you chose. **Skip setup** boots th
 
 On a phone, later visits ask before they boot the VM, because a boot can download the Linux image again.
 
-The subscription option runs `claude auth login` or `codex login` in the terminal. It needs guest networking, which needs a Wisp relay, so setup disables it on a build that has none. Read [Guest networking](#guest-networking).
+**Subscription** runs `claude auth login` or `codex login` in the terminal, and you sign in on the vendor's own site. It needs guest networking, which needs a Wisp relay. On a build that has none, setup says so and leaves the agent signed out. Read [Guest networking](#guest-networking).
+
+The setup screen links to the source at the commit the build was made from, including the file that handles your API key.
 
 ## How your API key is handled
 
@@ -123,6 +137,7 @@ Programs in the VM can drive the workbench through these commands, which are on 
 - Docker, KVM, and raw ICMP do not work in the guest.
 - Opening a folder from disk and writing a reviewed diff back to it needs the File System Access API, which only Chromium browsers have. Other browsers fall back to upload and to `.patch` or `.tar.gz` download.
 - Two tabs that share one VM disk are untested. Use one tab per browser profile.
+- Google's Antigravity CLI does not run. Its Linux arm64 build uses the `ldapr` instruction, which the `unkernel` CPU does not implement, so the binary stops with an illegal instruction when it starts. This was tested with Antigravity 1.5.18.
 - Phones get a single-pane layout with a bottom bar and extra terminal keys. The layout is tested in Chromium with touch emulation. The VM is untested on real phone browsers, and a first visit still downloads about 86 MB.
 
 ## Run it locally
@@ -172,6 +187,7 @@ These repository variables change the build:
 | `VITE_DISTRO_BASE_URL` | Where the `.erofs` images are served from. The host must allow CORS and `Range` requests. |
 | `VITE_WISP_URL` | Your Wisp relay, for guest networking. |
 | `VITE_AGENTS_DISK_URL` | A packed agents image. Leave it unset for a public site. |
+| `VITE_REPO_URL` | The repository that the setup screen links to. The default is the repository that runs the workflow. |
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the type check, the unit tests, and the build on every push and pull request.
 

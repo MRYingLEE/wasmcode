@@ -2387,6 +2387,54 @@ textarea {
   color: var(--text-muted);
 }
 
+.setup-note a,
+.setup-facts a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-focus);
+  text-underline-offset: 2px;
+}
+.setup-note a:hover,
+.setup-facts a:hover {
+  color: var(--text);
+  text-decoration-color: currentColor;
+}
+.setup-note code,
+.setup-facts code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+/* What happens to a credential, one fact per line. */
+.setup-facts {
+  margin: 0;
+  padding: 0 0 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.setup-facts li::marker {
+  color: var(--text-dim);
+}
+.setup-unavailable {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  background: var(--amber-soft);
+  color: var(--text-secondary);
+}
+.setup-unavailable strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.setup-note + .setup-source {
+  margin-top: -18px;
+}
+
 .setup-check {
   display: flex;
   align-items: flex-start;

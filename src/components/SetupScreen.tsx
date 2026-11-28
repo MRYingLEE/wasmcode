@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Check, Circle, Loader2, X } from "lucide-react";
 import { AGENT_CLI_IDS, AGENT_CLI_PACKAGES, formatMegabytes, type AgentCliId } from "../sandbox/agentInstall";
 
 /** What a first visit downloads before the VM is usable (measured, see README). */
 export const LINUX_FIRST_BOOT_BYTES = 86_000_000;
 
-export type SignInMethod = "key" | "subscription";
+/** "later" asks for nothing during setup. It is the default, so the page never opens on a secret field. */
+export type SignInMethod = "later" | "key" | "subscription";
 
 export interface SetupChoices {
   agents: Record<AgentCliId, { enabled: boolean; method: SignInMethod; apiKey: string }>;
@@ -43,10 +44,61 @@ interface SetupScreenProps {
   onResume: (remember: boolean) => void;
 }
 
-const AGENT_COPY: Record<AgentCliId, { subscription: string; keyLabel: string; keyPlaceholder: string }> = {
-  claude: { subscription: "Claude subscription", keyLabel: "Anthropic API key", keyPlaceholder: "sk-ant-…" },
-  codex: { subscription: "ChatGPT subscription", keyLabel: "OpenAI API key", keyPlaceholder: "sk-…" },
+interface AgentCopy {
+  keyLabel: string;
+  keyPlaceholder: string;
+  /** The only host the page sends this key to. */
+  apiHost: string;
+  keysUrl: string;
+  keysSite: string;
+  /** What the subscription is called, and where the vendor's own sign-in page is. */
+  plan: string;
+  signInSite: string;
+  signInCommand: string;
+}
+
+const AGENT_COPY: Record<AgentCliId, AgentCopy> = {
+  claude: {
+    keyLabel: "Anthropic API key",
+    keyPlaceholder: "sk-ant-…",
+    apiHost: "api.anthropic.com",
+    keysUrl: "https://platform.claude.com/settings/keys",
+    keysSite: "platform.claude.com",
+    plan: "Claude subscription",
+    signInSite: "claude.ai",
+    signInCommand: "claude auth login",
+  },
+  codex: {
+    keyLabel: "OpenAI API key",
+    keyPlaceholder: "sk-…",
+    apiHost: "api.openai.com",
+    keysUrl: "https://platform.openai.com/api-keys",
+    keysSite: "platform.openai.com",
+    plan: "ChatGPT plan",
+    signInSite: "auth.openai.com",
+    signInCommand: "codex login --device-auth",
+  },
 };
+
+const SIGN_IN_METHODS: Array<{ method: SignInMethod; label: string }> = [
+  { method: "later", label: "Later" },
+  { method: "key", label: "API key" },
+  { method: "subscription", label: "Subscription" },
+];
+
+/** Links point at the commit this build was made from, so a reader checks the code that is running. */
+const SOURCE_REF = __WC_COMMIT__ || "main";
+const SOURCE_URL = `${__WC_REPO_URL__}/tree/${SOURCE_REF}`;
+const KEY_CODE_URL = `${__WC_REPO_URL__}/blob/${SOURCE_REF}/src/controlPlane/vsockApiBridge.ts`;
+const RELAY_DOCS_URL = `${__WC_REPO_URL__}#guest-networking`;
+
+function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  );
+}
 
 const BROWSER_NOTE = "Needs Chrome or Edge 137+, Firefox 153+, or Safari 27+.";
 
@@ -68,8 +120,8 @@ export function SetupScreen({
 }: SetupScreenProps) {
   const [choices, setChoices] = useState<SetupChoices>({
     agents: {
-      claude: { enabled: false, method: "key", apiKey: "" },
-      codex: { enabled: false, method: "key", apiKey: "" },
+      claude: { enabled: false, method: "later", apiKey: "" },
+      codex: { enabled: false, method: "later", apiKey: "" },
     },
     demoProject: false,
   });
@@ -221,28 +273,34 @@ export function SetupScreen({
                   {agent.enabled && (
                     <div className="setup-option-body">
                       <div className="setup-segment" role="radiogroup" aria-label={`${pkg.label} sign-in`}>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={agent.method === "key"}
-                          className={agent.method === "key" ? "on" : ""}
-                          onClick={() => patchAgent(id, { method: "key" })}
-                        >
-                          API key
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={agent.method === "subscription"}
-                          className={agent.method === "subscription" ? "on" : ""}
-                          disabled={!subscriptionAvailable}
-                          onClick={() => patchAgent(id, { method: "subscription" })}
-                        >
-                          {copy.subscription}
-                        </button>
+                        {SIGN_IN_METHODS.map(({ method, label }) => (
+                          <button
+                            key={method}
+                            type="button"
+                            role="radio"
+                            aria-checked={agent.method === method}
+                            className={agent.method === method ? "on" : ""}
+                            onClick={() => patchAgent(id, { method })}
+                          >
+                            {label}
+                          </button>
+                        ))}
                       </div>
 
-                      {agent.method === "key" ? (
+                      {agent.method === "later" && (
+                        <p className="setup-note">
+                          Setup asks for nothing. Sign in when you want to run {pkg.label}: add a key under Settings,
+                          Providers
+                          {subscriptionAvailable && (
+                            <>
+                              , or run <code>{copy.signInCommand}</code> in the terminal
+                            </>
+                          )}
+                          .
+                        </p>
+                      )}
+
+                      {agent.method === "key" && (
                         <>
                           <label className="setup-field">
                             <span>{copy.keyLabel}</span>
@@ -256,24 +314,40 @@ export function SetupScreen({
                               onChange={(e) => patchAgent(id, { apiKey: e.target.value })}
                             />
                           </label>
-                          <p className="setup-note" id={`setup-key-note-${id}`}>
-                            Stored in this browser only. The VM never sees it: the page adds it to the requests{" "}
-                            {pkg.label} sends. You can also add it later in Settings.
-                          </p>
+                          <ul className="setup-facts" id={`setup-key-note-${id}`}>
+                            <li>The key stays in this browser&apos;s local storage. It never enters the VM.</li>
+                            <li>
+                              This page sends it only to <code>{copy.apiHost}</code>.{" "}
+                              <ExternalLink href={KEY_CODE_URL}>Read the code that does it</ExternalLink>.
+                            </li>
+                            <li>
+                              Use a key with a spending limit, and revoke it when you are done.{" "}
+                              <ExternalLink href={copy.keysUrl}>Create one at {copy.keysSite}</ExternalLink>.
+                            </li>
+                          </ul>
                         </>
-                      ) : (
-                        <p className="setup-note">
-                          After boot, the terminal opens the sign-in for you. The token is kept on the VM&apos;s disk
-                          in this browser.
-                        </p>
                       )}
 
-                      {!subscriptionAvailable && (
-                        <p className="setup-note">
-                          Subscription sign-in needs guest networking, and this site has no network relay. Use an API
-                          key, or add a relay under Settings, Sandbox VM.
-                        </p>
-                      )}
+                      {agent.method === "subscription" &&
+                        (subscriptionAvailable ? (
+                          <ul className="setup-facts">
+                            <li>
+                              After setup, the terminal runs <code>{copy.signInCommand}</code> and shows a link.
+                            </li>
+                            <li>
+                              You sign in to your {copy.plan} on <code>{copy.signInSite}</code>, in your own browser
+                              tab. This page never sees your password.
+                            </li>
+                            <li>{pkg.label} keeps its token on the VM&apos;s disk, in this browser.</li>
+                          </ul>
+                        ) : (
+                          <p className="setup-note setup-unavailable" role="status">
+                            <strong>Not available on this site.</strong> {pkg.label} signs in to your {copy.plan} from
+                            inside the VM, and this site gives the VM no internet access. Setup installs {pkg.label}{" "}
+                            and leaves it signed out. Use an API key here, or{" "}
+                            <ExternalLink href={RELAY_DOCS_URL}>run WASMCode with a network relay</ExternalLink>.
+                          </p>
+                        ))}
                     </div>
                   )}
                 </div>
@@ -325,6 +399,16 @@ export function SetupScreen({
         </div>
         <p className="setup-note">
           Downloads about {formatMegabytes(totalBytes)}: {sizeParts.join(", ")}. {BROWSER_NOTE}
+        </p>
+        <p className="setup-note setup-source">
+          Open source under the MIT License. <ExternalLink href={SOURCE_URL}>Read the source</ExternalLink>
+          {__WC_COMMIT__ && (
+            <>
+              {" "}
+              for this build, commit <code>{__WC_COMMIT__.slice(0, 7)}</code>
+            </>
+          )}
+          .
         </p>
       </form>
     </div>

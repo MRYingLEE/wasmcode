@@ -683,7 +683,8 @@ export function App() {
           (id) => installed[id] && choices.agents[id].enabled && choices.agents[id].method === "subscription"
         )
       : undefined;
-    if (signIn) {
+    // The CLI signs in from inside the VM, so without guest networking the command could only fail.
+    if (signIn && settingsRef.current.enableNetwork) {
       pendingTerminalCmdRef.current = signIn === "claude" ? "claude auth login\n" : "codex login --device-auth\n";
       setActiveTab("terminal");
       setDrawerOpen(true);
