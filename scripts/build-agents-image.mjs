@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { createKernel, directBackend, nodeFs } from "unkernel/node";
+import { spawnSync } from "node:child_process";
+import { createKernel } from "unkernel/node";
 
 const BINS_DIR = "/tmp/agent-bins";
 const OUT_DIR = path.resolve("public/distros");
-const BASE_DISTRO = path.join(OUT_DIR, "alpine-dev.erofs");
+const BASE_DISTRO = path.join(OUT_DIR, "alpine.erofs");
 const AGENTS_EROFS = path.join(OUT_DIR, "agents.erofs");
 
 async function main() {
@@ -15,52 +17,36 @@ async function main() {
     throw new Error("Missing /tmp/agent-bins/claude.zst");
   }
 
-  console.log("[build-agents-image] Booting Alpine Dev builder VM...");
-  const vm = await createKernel({
-    distro: BASE_DISTRO,
-    net: directBackend(),
-    memoryMiB: 1536,
-    mounts: {
-      "/bins": nodeFs(BINS_DIR),
-      "/out": nodeFs(OUT_DIR),
-    },
-  });
-
-  const run = async (cmd, timeout = 300000) => {
-    console.log(`[vm] $ ${cmd}`);
-    const res = await vm.exec("/bin/sh", ["-c", cmd], { user: "root", timeout });
-    if (res.stdout.trim()) console.log(res.stdout.trim());
-    if (res.stderr.trim()) console.error(res.stderr.trim());
-    if (res.exitCode !== 0) throw new Error(`Failed (exit ${res.exitCode}): ${cmd}`);
-    return res;
-  };
-
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "wasmcode-agents-image-"));
   try {
-    await run("for i in $(seq 1 30); do ip route | grep -q default && break; sleep 0.2; done");
-    await run("apk add --no-cache erofs-utils zstd");
+    fs.chmodSync(stageDir, 0o755);
+    const binDir = path.join(stageDir, "bin");
+    fs.mkdirSync(binDir);
+    for (const id of ["claude", "codex"]) {
+      const source = path.join(BINS_DIR, id);
+      if (fs.existsSync(source)) {
+        fs.copyFileSync(source, path.join(binDir, id));
+      } else if (id === "claude") {
+        const result = spawnSync("zstd", ["-dc", path.join(BINS_DIR, "claude.zst")], {
+          encoding: "buffer",
+          maxBuffer: 512 * 1024 * 1024,
+        });
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error("Failed to decompress claude.zst");
+        fs.writeFileSync(path.join(binDir, id), result.stdout);
+      }
+      fs.chmodSync(path.join(binDir, id), 0o755);
+    }
 
-    // Decompress claude.zst -> /bins/stage/bin/claude on host mount (uses zero guest tmpfs RAM!)
-    await run(`
-      mkdir -p /bins/stage/bin
-      if [ ! -x /bins/stage/bin/claude ]; then
-        zstd -dc /bins/claude.zst > /bins/stage/bin/claude
-        chmod 755 /bins/stage/bin/claude
-      fi
-      if [ ! -x /bins/stage/bin/codex ]; then
-        cp /bins/codex /bins/stage/bin/codex
-        chmod 755 /bins/stage/bin/codex
-      fi
-      ls -lh /bins/stage/bin
-    `);
-
-    // Pack both real arm64-musl binaries into a read-only EROFS disk
-    await run(`
-      rm -f /out/agents.erofs
-      mkfs.erofs -L kwagents /out/agents.erofs /bins/stage
-      ls -lh /out/agents.erofs
-    `);
+    console.log("[build-agents-image] Packing binaries into agents.erofs...");
+    fs.rmSync(AGENTS_EROFS, { force: true });
+    const pack = spawnSync("mkfs.erofs", ["-L", "kwagents", AGENTS_EROFS, stageDir], {
+      stdio: "inherit",
+    });
+    if (pack.error) throw pack.error;
+    if (pack.status !== 0) throw new Error("Failed to build agents.erofs");
   } finally {
-    await vm.stop();
+    fs.rmSync(stageDir, { recursive: true, force: true });
   }
 
   // Verify BOTH real binaries execute completely air-gapped from agents.erofs!

@@ -14,6 +14,7 @@
     "test:vm": "node scripts/test-vm.mjs",
     "preview": "vite preview",
     "build:dev-image": "node scripts/build-dev-image.mjs",
+    "prepare:agent-bins": "node scripts/prepare-agent-bins.mjs",
     "build:agents-image": "node scripts/build-agents-image.mjs"
   },
   "dependencies": {

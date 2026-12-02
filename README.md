@@ -30,7 +30,7 @@ WASMCode adds the parts that make it an agent workbench:
 
 - Three agent drivers run a turn: the `claude` binary, the `codex` binary, or a small agent loop in the page that calls Anthropic, OpenAI, OpenRouter, or a local model directly. A scripted demo agent needs no key.
 - A key bridge keeps your API key in the page. The CLIs in the VM talk to `127.0.0.1:4100`, and the page forwards only the endpoints they need to the provider that owns the key.
-- An installer downloads each vendor's own package from `registry.npmjs.org`, pipes it into `tar` in the VM, and checks the binary against a pinned SHA-256. This site hosts neither binary.
+- The default Pages build packages the pinned Claude Code and Codex binaries into an optional read-only image, so they are ready in the VM without a separate install. A build without that image can still download each vendor's npm package on demand.
 - `/workspace` survives a reload. The page saves it to IndexedDB by content hash. Every agent turn starts with a snapshot, and you can rewind to that snapshot or undo the rewind.
 - The workbench has threads, chat, a terminal on a pty, an editor, a diff view, and a preview of web servers that run in the VM.
 
@@ -95,16 +95,16 @@ The page itself holds your credentials. Run a build you trust, which means your 
 
 ## How the agent CLIs get into the VM
 
-The CLIs are not part of the Linux image. When you click **Install**:
+When a build does not include `agents.erofs`, the CLIs are not part of the Linux image. When you click **Install**:
 
 1. The page fetches the vendor's package from `registry.npmjs.org`. The version is pinned in [`src/sandbox/agentInstall.ts`](src/sandbox/agentInstall.ts).
 2. The page pipes the package into `tar` in the VM over stdin. The VM needs no network for this step.
 3. The VM unpacks only the binary and checks its SHA-256 against the pinned value. A binary that does not match is deleted.
 4. The VM moves the binary to `/data/wc-agents/bin`, on the persistent disk. It is still there after a reload.
 
-Claude Code is proprietary and is used under [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance). Codex is Apache-2.0. Because the download goes from npm to your browser, a WASMCode deployment does not redistribute either one.
+Claude Code is proprietary and is used under [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance). Codex is Apache-2.0. The default Pages workflow downloads both pinned npm packages at build time and redistributes them in `agents.erofs`; only do this where the applicable vendor terms permit it. To deploy without redistributing the CLIs, set `VITE_AGENTS_DISK_URL` to an authorized hosted image or disable **include_agents_image** in a workflow dispatch.
 
-For offline work you can pack both binaries into an image yourself with `npm run build:agents-image`. Do not host that image publicly unless the vendors' terms allow you to.
+For a local image, install the host's `erofs-utils`, then run `npm run prepare:agent-bins` and `npm run build:agents-image`. The Pages workflow includes the agents image by default and uses the small base distro; `alpine-dev.erofs` and `agents.erofs` cannot both be bundled on Pages because of the site-size limit. In a workflow dispatch, choose one of those images.
 
 ## Guest networking
 

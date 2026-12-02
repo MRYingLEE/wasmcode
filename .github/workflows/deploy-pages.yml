@@ -8,6 +8,11 @@ on:
       include_dev_image:
         description: "Build and bundle alpine-dev.erofs (~377 MiB with Python 3.14, Node 24, GCC 15, Git, rg)"
         required: false
+        default: false
+        type: boolean
+      include_agents_image:
+        description: "Bundle Claude Code and Codex (~655 MiB; only if vendor terms allow redistribution)"
+        required: false
         default: true
         type: boolean
 
@@ -36,20 +41,38 @@ jobs:
       - name: Install dependencies & sync unkernel.wasm
         run: npm ci
 
-      - name: Determine whether to bundle alpine-dev.erofs
-        id: dev_flag
+      - name: Determine bundled images
+        id: image_flags
         shell: bash
+        env:
+          VITE_DISTRO_BASE_URL: ${{ vars.VITE_DISTRO_BASE_URL }}
+          VITE_AGENTS_DISK_URL: ${{ vars.VITE_AGENTS_DISK_URL }}
+          INCLUDE_DEV_IMAGE: ${{ inputs.include_dev_image }}
+          INCLUDE_AGENTS_IMAGE: ${{ inputs.include_agents_image }}
         run: |
-          if [ -n "${{ vars.VITE_DISTRO_BASE_URL }}" ]; then
-            echo "build_dev=false" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "build_dev=${{ inputs.include_dev_image }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$VITE_DISTRO_BASE_URL" ]; then
+            build_dev=false
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            build_dev="$INCLUDE_DEV_IMAGE"
           else
-            echo "build_dev=true" >> "$GITHUB_OUTPUT"
+            build_dev=false
           fi
+          if [ -n "$VITE_AGENTS_DISK_URL" ]; then
+            build_agents=false
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            build_agents="$INCLUDE_AGENTS_IMAGE"
+          else
+            build_agents=true
+          fi
+          if [ "$build_dev" = "true" ] && [ "$build_agents" = "true" ]; then
+            echo "GitHub Pages cannot host both large images within its 1 GiB site limit. Select one." >&2
+            exit 1
+          fi
+          echo "build_dev=$build_dev" >> "$GITHUB_OUTPUT"
+          echo "build_agents=$build_agents" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached alpine-dev.erofs
-        if: steps.dev_flag.outputs.build_dev == 'true'
+        if: steps.image_flags.outputs.build_dev == 'true'
         id: cache_dev_image
         uses: actions/cache@v4
         with:
@@ -57,8 +80,24 @@ jobs:
           key: alpine-dev-erofs-${{ hashFiles('scripts/build-dev-image.mjs', 'public/distros/alpine.erofs') }}
 
       - name: Build alpine-dev.erofs inside Wasm Linux (cache miss)
-        if: steps.dev_flag.outputs.build_dev == 'true' && steps.cache_dev_image.outputs.cache-hit != 'true'
+        if: steps.image_flags.outputs.build_dev == 'true' && steps.cache_dev_image.outputs.cache-hit != 'true'
         run: npm run build:dev-image
+
+      - name: Restore cached agents.erofs
+        if: steps.image_flags.outputs.build_agents == 'true'
+        id: cache_agents_image
+        uses: actions/cache@v4
+        with:
+          path: public/distros/agents.erofs
+          key: agents-erofs-${{ hashFiles('scripts/build-agents-image.mjs', 'scripts/prepare-agent-bins.mjs', 'src/sandbox/agentInstall.ts', 'public/distros/alpine.erofs') }}
+
+      - name: Install EROFS image tooling
+        if: steps.image_flags.outputs.build_agents == 'true' && steps.cache_agents_image.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y erofs-utils
+
+      - name: Download and verify agent CLIs, then build agents.erofs
+        if: steps.image_flags.outputs.build_agents == 'true' && steps.cache_agents_image.outputs.cache-hit != 'true'
+        run: npm run prepare:agent-bins && npm run build:agents-image
 
       - name: Compute GitHub Pages base path
         id: pages_base
